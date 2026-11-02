@@ -323,6 +323,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_DETOK_SUFFIX_PRIME: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
     VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS: int = 0
     VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK: bool = False
@@ -2365,6 +2366,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # last 4-24 tokens instead of the whole prompt (detokenizer_suffix.py).
     # Exact; a prompt that ends inside a character keeps the full prime.
     "VLLM_TPU_DETOK_SUFFIX_PRIME": env_bool("VLLM_TPU_DETOK_SUFFIX_PRIME"),
+    # Encode that cache's missed pieces with fastokens, which reads the same
+    # tokenizer file and returns the same ids, instead of the HF batch encode.
+    "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS": env_bool(
+        "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS"
+    ),
     # Recent prompts whose ids a new prompt reuses up to the last added token
     # they share (segment_tokenize.py). 0 keeps no prompts: every prompt is
     # split and looked up piece by piece.

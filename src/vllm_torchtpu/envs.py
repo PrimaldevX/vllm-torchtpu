@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_LSE_ROW_PAIRS: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS: int = 512
+    TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = True
     TPU_DCP_LSE_MERGE_A2A_PACK: bool = False
     TPU_DCP_LSE_MERGE_A2A_REAL_ROWS: bool = False
@@ -967,6 +968,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 512 beat 256, 768 and 1024 below 4096 tokens and tied at 4096.
     "TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS": env_int(
         "TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS", 512
+    ),
+    # With TPU_DCP_MERGE_VSPACE_FUSED: also merge in V space on the buckets
+    # the chunked merge leaves unsplit (one chunk), e.g. the 192-384-token
+    # decode buckets that take TPU_DCP_MLA_UV_BEFORE_MERGE. One W_UV matmul,
+    # weight and reduce-scatter instead of the pre-merge projection, its
+    # [H,T,V] -> [T,H,V] transpose and the heads-major lse_rescale pass.
+    "TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED": env_bool(
+        "TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED"
     ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins

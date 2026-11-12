@@ -660,6 +660,72 @@ def test_op_body_pads_a_call_between_kernel_sizes(
     assert bool(jnp.all(out == expected[None]))
 
 
+@pytest.mark.parametrize(
+    ("tokens", "max_rows", "want"),
+    [
+        (112, 0, ("kernel", 112)),  # default: every ROW_BUCKETS size
+        (112, 96, ("chain", 112)),  # capped: the usual path above 96
+        (96, 96, ("kernel", 96)),
+        (8, 96, ("kernel", 16)),  # padded to the smallest size, under the cap
+        (192, 128, ("chain", 192)),
+    ],
+)
+def test_max_rows_caps_the_kernel_row_counts(monkeypatch, tokens, max_rows, want):
+    """TPU_MOE_TP_DECODE_MAX_ROWS: the fused kernel runs only at row counts up
+    to the cap; a larger call takes `_tp_chain` and the psum."""
+    import jax
+    import jax.numpy as jnp
+
+    calls = []
+
+    def fake_kernel(x, *args, **kwargs):
+        calls.append(("kernel", x.shape[0]))
+        return x
+
+    def fake_chain(x, *args):
+        calls.append(("chain", x.shape[0]))
+        return jnp.ones_like(x)
+
+    monkeypatch.setattr(envs, "TPU_MOE_TP_DECODE_MAX_ROWS", max_rows)
+    monkeypatch.setattr(moe_tp_decode, "_tp_chain", fake_chain)
+    monkeypatch.setattr(
+        moe_tp_decode.kernel,
+        "can_use_moe_tp_decode",
+        lambda x, *a, **k: x.shape[0] in moe_tp_decode.kernel.ROW_BUCKETS,
+    )
+    monkeypatch.setattr(moe_tp_decode.kernel, "moe_tp_decode", fake_kernel)
+    statics = moe_tp_decode._OpStatics(
+        topk=TOPK,
+        routed_scale=ROUTED_SCALE,
+        activation="silu",
+        use_sparse_core=False,
+        onehot_threshold=0,
+    )
+    body = moe_tp_decode._op_body(statics, n_ranks=2, axis="d")
+    f32, f8 = jnp.float32, jnp.float8_e4m3fn
+    operands = (
+        jnp.zeros((tokens, H), jnp.bfloat16),
+        jnp.zeros((tokens, E), f32),
+        jnp.zeros((E,), f32),
+        jnp.zeros((256,), jnp.bool_),
+        jnp.zeros((E, H, 2 * INTER), f8),
+        jnp.zeros((E, INTER, H), f8),
+        jnp.zeros((E, 1, 1, 2 * INTER), f32),
+        jnp.zeros((E, 1, 1, H), f32),
+        jnp.zeros((H, 2 * FS), f8),
+        jnp.zeros((2 * FS,), f32),
+        jnp.zeros((FS, H), f8),
+        jnp.zeros((H,), f32),
+        jnp.zeros((1, 1), jnp.int32),
+        jnp.zeros((1, 1), jnp.int32),
+    )
+    stacked = [jnp.stack([a, a]) for a in operands]
+    out = jax.vmap(body, axis_name="d")(*stacked)
+    assert out.shape == (2, tokens, H)
+    assert calls == [want]
+    assert moe_tp_decode._kernel_row_ok(want[1]) is (want[0] == "kernel")
+
+
 def _reference_ep_moe(
     x, w1, w2, w1_scale, w2_scale, w1_bias, w2_bias, topk_weights, topk_ids, e0, **kw
 ):

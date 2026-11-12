@@ -139,6 +139,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
+    TPU_MOE_TP_DECODE_MAX_ROWS: int = 0
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -1532,6 +1533,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # independent and padding rows get zero weight, so each row's output
     # equals the larger bucket's bit for bit. Default off.
     "TPU_MOE_TP_DECODE_PAD_ROWS": env_bool("TPU_MOE_TP_DECODE_PAD_ROWS", False),
+    # moe_tp_decode: run the fused kernel only at row counts up to this; larger
+    # calls take the usual path (`_tp_chain` and a psum; under expert
+    # parallelism the grouped-matmul / one-hot MoE). 0 (default) = every
+    # kernel row count (ROW_BUCKETS, up to 192). 96 = the row counts before
+    # 112-192 were admitted, which expert-parallel decode runs measured.
+    "TPU_MOE_TP_DECODE_MAX_ROWS": env_nonnegative_int("TPU_MOE_TP_DECODE_MAX_ROWS", 0),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

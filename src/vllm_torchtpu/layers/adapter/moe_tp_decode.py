@@ -359,7 +359,8 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     rows = tuple(
         m
         for m in kernel.ROW_BUCKETS
-        if kernel.can_use_moe_tp_decode(
+        if _kernel_row_ok(m)
+        and kernel.can_use_moe_tp_decode(
             jax.ShapeDtypeStruct((m, hidden), jnp.bfloat16),
             jax.ShapeDtypeStruct((m, experts), jnp.float32),
             *(_sds(t) for t in weights),
@@ -522,6 +523,13 @@ def _routed_partial(x, w, ids, w13, w2, s13, s2, sw13, ss13, sw2, ss2, st, e0=No
     return shared + routed * st.routed_scale
 
 
+def _kernel_row_ok(m: int) -> bool:
+    """Whether TPU_MOE_TP_DECODE_MAX_ROWS lets the fused kernel run `m` rows
+    (0, the default: every kernel row count)."""
+    cap = envs.TPU_MOE_TP_DECODE_MAX_ROWS
+    return cap <= 0 or m <= cap
+
+
 def _kernel_rows(n: int, pad_rows: bool) -> int:
     """The row count the kernel runs an n-row call on: n when the kernel has
     that size; the smallest size above n when n is below the smallest size,
@@ -571,7 +579,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             # bucket's; the plain-XLA fallback below costs far more.
             xp = jnp.pad(x, ((0, m - n), (0, 0)))
             sp = jnp.pad(scores, ((0, m - n), (0, 0)))
-            if kernel.can_use_moe_tp_decode(
+            if _kernel_row_ok(m) and kernel.can_use_moe_tp_decode(
                 xp, sp, bias, *weights, topk=statics.topk, n_ranks=n_ranks
             ):
                 return kernel.moe_tp_decode(
@@ -590,7 +598,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     ag_pairs=statics.ag_pairs,
                     exchange_pieces=statics.exchange_pieces,
                 )[:n]
-        if kernel.can_use_moe_tp_decode(
+        if _kernel_row_ok(n) and kernel.can_use_moe_tp_decode(
             x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks
         ):
             return kernel.moe_tp_decode(

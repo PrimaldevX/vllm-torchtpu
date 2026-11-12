@@ -69,6 +69,7 @@ from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.absorb_q import (
     HEAD_TAIL_LANES,
     absorb_q,
+    absorb_q_full,
     absorb_q_head,
 )
 from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
@@ -135,6 +136,22 @@ def _fake_absorb_q_head(
 
 _absorb_q_head = pallas.jax_op("pallas::mla_absorb_q_head", absorb_q_head)
 _absorb_q_head.register_fake(_fake_absorb_q_head)
+
+
+def _fake_absorb_q_full(
+    q: torch.Tensor, w_uk_t: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens, heads = q.shape[0], w_uk_t.shape[0]
+    return (
+        q.new_empty((tokens, heads, w_uk_t.shape[2])),
+        q.new_empty((tokens, heads, HEAD_TAIL_LANES)),
+    )
+
+
+# TPU_MLA_ABSORB_FULL_Q: absorb_q on the q_b output [T, H * qk_head_dim], plus
+# each head's last 128 lanes for the prologue kernel (absorb_q_head's kernel).
+_absorb_q_full = pallas.jax_op("pallas::mla_absorb_q_full", absorb_q_full)
+_absorb_q_full.register_fake(_fake_absorb_q_full)
 
 
 def _uv_before_merge_applies(num_tokens: int, is_backbone: bool) -> bool:
@@ -2926,7 +2943,21 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # Evaluate projection matrices directly across input precision
         # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting
         # right before `torch.bmm`.
-        if (
+        # TPU_MLA_ABSORB_FULL_Q hands the whole q, [T, H * head_dim], as both
+        # q_nope and q_pe (prologue on; a 2-D q_nope marks it). On the kernel,
+        # absorb_q_full -- absorb_q_head's kernel and VMEM-sized token block,
+        # as under TPU_MLA_ABSORB_Q_FROM_HEAD -- returns the absorbed q and
+        # each head's last 128 lanes, the raw head lanes the prologue ropes.
+        # Off the kernel, view q per head (the raw q head view, as before).
+        full_q = envs.TPU_MLA_ABSORB_FULL_Q and q_nope.dim() == 2
+        if full_q and not (q_nope.device.type == "tpu" and w_uk_t_scale is None):
+            q_pe = q_nope.view(q_nope.shape[0], attn_heads, -1)
+            q_nope = q_pe[..., : w_uk_t_src.shape[1]]
+            full_q = False
+        if full_q:
+            ql_nope, q_pe = _absorb_q_full(q_nope, w_uk_t_src.to(q_nope.dtype))
+            ql_nope = ql_nope.to(input_dtype)
+        elif (
             envs.TPU_MLA_ABSORB_Q_FROM_HEAD
             and q_rope_table
             and q_pe.device.type == "tpu"

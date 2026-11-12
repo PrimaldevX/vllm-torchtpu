@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import torch
 from torch.nn import Parameter
 from torch_tpu._internal import pallas
+from vllm.compilation import backends as vllm_compilation_backends
 from vllm.config import CacheConfig, get_current_vllm_config_or_none
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
@@ -71,6 +72,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
+from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.absorb_q import absorb_q
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
@@ -632,6 +634,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             use_qb_absorb_overlap = (
                 envs.TPU_INDEXER_OVERLAP_QB_ABSORB
                 and not envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+                and not envs.TPU_MLA_ABSORB_FULL_Q
             )
             if envs.TPU_INDEXER_QB_OVERLAP and not use_qb_absorb_overlap:
                 self.topk_op_dcp_qb = self._build_streamidx_dcp_op(
@@ -2718,6 +2721,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         self.qb_absorb_overlap = bool(
             envs.TPU_INDEXER_OVERLAP_QB_ABSORB
             and not envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+            and not envs.TPU_MLA_ABSORB_FULL_Q
             and self.is_sparse
             and self.indexer is not None
             and indexer_dcp_size > 1
@@ -3080,24 +3084,49 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
         # the projection already returned the whole DCP group's heads.
-        q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-
-        # Add head dim of 1 to k_pe
-        assert k_pe is not None
-        k_pe = k_pe.unsqueeze(1)
-
         q_rope_table = None
         fold_q_rope = (
             getattr(self, "decode_prologue", False)
             and getattr(self, "_rope_neox_permuted", False)
             and llama_4_scaling is None
         )
+        # TPU_MLA_ABSORB_FULL_Q (with the prologue): q stays [T, H * 256] as
+        # q_b wrote it. Viewing it [T, H, 256] is a relayout of all of q, which
+        # XLA runs for whichever op reads that view; here none does: absorb_q
+        # reads q itself and hands the prologue kernel each head's last 128
+        # lanes. Fixed at trace time on the bucket size: decode buckets keep
+        # XLA's einsum. The backbone only: it is traced per bucket, so the
+        # comparison is static; the MTP drafter has one graph for every bucket.
+        absorb_full_q = (
+            envs.TPU_MLA_ABSORB_FULL_Q
+            and fold_q_rope
+            and self.qk_head_dim % 128 == 0
+            and vllm_compilation_backends.model_tag == "backbone"
+            and q.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+        )
+        if absorb_full_q:
+            q = q.reshape(q.shape[0], -1)
+            # Only dtype and token count are read from these (the sparse DCP
+            # path takes q_dcp_replicated); no per-head view of q exists.
+            q_nope = q_pe = q
+        else:
+            q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
+            q_nope, q_pe = q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+
+        # Add head dim of 1 to k_pe
+        assert k_pe is not None
+        k_pe = k_pe.unsqueeze(1)
+
         if fold_q_rope:
-            # k_pe exactly as below (the unused q half is dead code to XLA);
+            # k_pe exactly as below (the unused q half is dead code to XLA;
+            # under TPU_MLA_ABSORB_FULL_Q it is k_pe's own, so q is not read);
             # q_pe is roped in the attention kernel from the raw q head.
             k_pe_dtype = k_pe.dtype
-            _, k_pe = rope_half_split(self.rotary_emb, positions, q_pe, k_pe)
+            _, k_pe = rope_half_split(
+                self.rotary_emb, positions, k_pe if absorb_full_q else q_pe, k_pe
+            )
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
             q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
@@ -3139,12 +3168,15 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         q_dcp_replicated = None
         if self.dcp_q_replicate:
             if q_rope_table is not None:
-                # The raw q head view (q_pe un-roped) + the rope table.
+                # The raw q head view (q_pe un-roped) + the rope table; under
+                # TPU_MLA_ABSORB_FULL_Q, q [T, H * 256] twice (2-D marks it).
                 q_dcp_replicated = (q_nope, q, q_rope_table)
             elif self.is_sparse:
                 q_dcp_replicated = (q_nope, q_pe)
             q_proj_layer = cast(DCPGroupColumnParallelLinear, self._q_proj_layer())
-            if q_dcp_replicated is not None and topk_indices is not None:
+            if absorb_full_q:
+                pass  # this rank's shard is dead and never sliced
+            elif q_dcp_replicated is not None and topk_indices is not None:
                 # The sparse DCP path reads only q_dcp_replicated, so this
                 # rank's shard is dead. Slice the same heads on every rank: a
                 # rank-dependent slice makes every rank trace a different graph,

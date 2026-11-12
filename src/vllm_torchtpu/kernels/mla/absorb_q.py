@@ -23,6 +23,11 @@ the projection writes it and returns the absorbed q and, in the attention
 kernel's head-major tiles, the last `HEAD_TAIL_LANES` lanes of each head (all the
 attention kernel reads of the raw q head), so XLA never copies the whole q
 into the attention kernel's layout.
+
+`absorb_q_full` (TPU_MLA_ABSORB_FULL_Q) is that kernel on the q_b projection
+output itself, `[T, H * head_dim]`, handed over without any per-head view of q
+(tokens on sublanes, as q_b wrote it); below `MIN_TOKENS` it takes XLA's einsum
+on the per-head view instead.
 """
 
 import jax
@@ -146,6 +151,42 @@ def absorb_q_head(q2d: jax.Array, w_uk_t: jax.Array) -> tuple[jax.Array, jax.Arr
             vmem_limit_bytes=vmem_limit,
         ),
     )(q2d, w_uk_t)
+
+
+def absorb_q_full(q: jax.Array, w_uk_t: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`absorb_q(q.reshape(T, H, head_dim)[..., :nope], w_uk_t)` and the raw
+    rope lanes, both read in one pass over q as the q_b projection wrote it
+    (TPU_MLA_ABSORB_FULL_Q).
+
+    From `MIN_TOKENS` on this is `absorb_q_head`: per head, the same
+    (block, nope) @ (nope, R) product over a 128-aligned lane slice of the
+    (block, H * head_dim) input block, with its token block sized from VMEM
+    (`head_block_tokens`: 128 tokens at 64 heads x 256 lanes x rank 512 in
+    bf16). Below it, XLA's einsum on the per-head view, as `absorb_q` takes.
+
+    Args:
+      q: `[T, H * head_dim]`, each head's nope channels first.
+      w_uk_t: `[H, nope, R]`, `nope <= head_dim`.
+
+    Returns:
+      `[T, H, R]` in `q.dtype`, bit-identical to `absorb_q` on the slice, and
+      `q.reshape(T, H, head_dim)[..., -HEAD_TAIL_LANES:]` (`[T, H, 128]`,
+      un-roped: q_pe in its last `head_dim - nope` lanes) -- the lanes of the
+      raw q head the TPU_MLA_DECODE_PROLOGUE kernel reads, without the
+      `[T, H, head_dim]` relayout of q.
+    """
+    tokens, width = q.shape
+    heads, nope, _ = w_uk_t.shape
+    head_dim = width // heads
+    if head_dim * heads != width or nope > head_dim or head_dim % 128:
+        raise ValueError(
+            f"q {q.shape} is not [T, {heads} * head_dim] with a 128-aligned "
+            f"head_dim >= nope ({nope})"
+        )
+    if tokens < MIN_TOKENS:
+        q3 = q.reshape(tokens, heads, head_dim)
+        return absorb_q(q3[..., :nope], w_uk_t), q3[..., -HEAD_TAIL_LANES:]
+    return absorb_q_head(q, w_uk_t)
 
 
 def absorb_q(q_nope: jax.Array, w_uk_t: jax.Array) -> jax.Array:

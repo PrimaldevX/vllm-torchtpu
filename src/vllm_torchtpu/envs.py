@@ -231,6 +231,7 @@ if TYPE_CHECKING:
     TPU_MLA_TC_KV_WRITER: bool = False
     TPU_MLA_DECODE_PROLOGUE: bool = False
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
+    TPU_MLA_ABSORB_FULL_Q: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS: int = 32
     TPU_INDEXER_QB_OVERLAP: bool = False
@@ -1118,6 +1119,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # straight from the raw q head the attention kernel already takes, instead
     # of an XLA copy of the q_nope slice (prefill sizes; same bits).
     "TPU_MLA_ABSORB_Q_FROM_HEAD": env_bool("TPU_MLA_ABSORB_Q_FROM_HEAD", default=False),
+    # With TPU_MLA_DECODE_PROLOGUE, backbone buckets the Pallas absorb_q takes
+    # (T >= absorb_q.MIN_TOKENS): the MLA wrapper also keeps q as the q_b
+    # output [T, H * 256] (k_pe ropes with itself as the dead query, the dead
+    # q shard is never sliced), and `absorb_q_full` absorbs it there and hands
+    # the prologue kernel each head's last 128 lanes, so nothing views q as
+    # [T, H, 256] and XLA no longer relayouts all of q ahead of the two. The
+    # kernel is TPU_MLA_ABSORB_Q_FROM_HEAD's (`absorb_q_head`, token block
+    # sized from VMEM), with or without that switch; same bits. Decode buckets
+    # and the drafter unchanged.
+    "TPU_MLA_ABSORB_FULL_Q": env_bool("TPU_MLA_ABSORB_FULL_Q", default=False),
     # DCP sparse MLA, fused-prep decode buckets (TPU_DCP_MLA_FUSED_PREP): the
     # SparseCore gather feeding the attention kernel writes the step's KV rows
     # into both caches itself (then fences), instead of a separate cache

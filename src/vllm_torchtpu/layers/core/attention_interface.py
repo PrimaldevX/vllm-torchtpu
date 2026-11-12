@@ -1696,6 +1696,7 @@ def sparse_mla_attention_dcp(
                 if topk_idx.shape[0] <= envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS
                 else 0
             ),
+            out_pieces_order=envs.TPU_DCP_MLA_PIECE_ORDER,
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,

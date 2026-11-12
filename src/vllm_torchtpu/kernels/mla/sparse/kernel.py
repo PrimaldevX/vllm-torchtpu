@@ -3782,6 +3782,17 @@ def _attention_kernel(
     ### ------- Kernel end ------- ###
 
 
+# TPU_DCP_MLA_PIECE_ORDER values (see `out_pieces_order`).
+PIECE_ORDERS = ("barrier", "edge", "small_barrier", "none")
+
+
+def _order_zero(x: jax.Array) -> jax.Array:
+    """An int32 0 that XLA cannot fold, read from one element of `x`."""
+    v = lax.slice(x, (0,) * x.ndim, (1,) * x.ndim).reshape(())
+    # False for every float, NaN included; not foldable without knowing v.
+    return ((v != v) & (v == v)).astype(jnp.int32)
+
+
 def merge_pieces_supported(num_tokens: int, chunk_size: int, pieces: int) -> bool:
     """Whether `out_pieces=pieces` applies to a `num_tokens` bucket attended in
     `chunk_size` chunks: several whole chunks, and pieces that are whole chunks
@@ -3883,6 +3894,7 @@ def prepare_outputs(
         "packed_gather",
         "out_vmem",
         "gather_window_cache",
+        "out_pieces_order",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -3945,6 +3957,7 @@ def sparse_ragged_paged_attention(
     packed_gather: bool = False,
     out_vmem: int = 0,
     gather_window_cache: bool = False,
+    out_pieces_order: str = "barrier",
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -4120,6 +4133,10 @@ def sparse_ragged_paged_attention(
       out_pieces_gather_first: With `out_pieces` taken: issue every chunk's
         gather before any attention and tie the gathers of the chunks after
         piece 0 to piece 0's buffers with an optimization barrier. Same values.
+      out_pieces_order: With `out_pieces` taken, how piece k's first attention
+        call waits for piece k-1's (`PIECE_ORDERS`): "edge" adds a zero read
+        from piece k-1's lse to its scalar prefetch; "barrier" (default) and
+        "small_barrier" use optimization barriers; "none" nothing. Same values.
       packed_rope: SparseCore layout only. `cache_kv_rope` stores each token's
         rope in 16 words, eight tokens per row
         (`SparseMLAKVCacheSpec.packed_rope`); the gather expands it to the
@@ -4159,6 +4176,8 @@ def sparse_ragged_paged_attention(
             f"cache_layout must be {TENSORCORE_CACHE_LAYOUT!r} or "
             f"{SPARSECORE_CACHE_LAYOUT!r}, got {cache_layout!r}"
         )
+    if out_pieces_order not in PIECE_ORDERS:
+        raise ValueError(f"unknown out_pieces_order {out_pieces_order!r}")
     sparsecore_layout = cache_layout == SPARSECORE_CACHE_LAYOUT
     # Tokens per ROPE cache row: four padded 128-byte rows, or eight packed.
     rope_tokens_per_row = 8 if packed_rope else 4
@@ -4709,12 +4728,20 @@ def sparse_ragged_paged_attention(
         extra = {"out_piece": out_piece}
         if pre[i] is not None:
             extra["pre_gathered"] = pre[i]
-        if piece_rows and i:
+        if piece_rows and i and out_pieces_order == "barrier":
             # Merge pieces leave the attention calls independent, and XLA is
             # then free to run them in any order (it reversed them). Keep the
             # incumbent's order -- the merge's chunk order -- by handing call
             # i its (read-only) q through a barrier with call i-1's output.
             extra["q_in"], _ = lax.optimization_barrier((q, prev_out))
+        elif piece_rows and i and start_pos == offset:
+            # A piece's later chunks already read its lse; order its first.
+            if out_pieces_order == "edge":
+                extra["order_dep"] = _order_zero(piece_lses[-1])
+            elif out_pieces_order == "small_barrier":
+                extra["order_dep"], _ = lax.optimization_barrier(
+                    (jnp.zeros((2,), jnp.int32), piece_lses[-1])
+                )
         result = run_chunk(i, piece_lse, **extra)
         prev_out = result[0]
         if kv_write is not None:
@@ -4872,6 +4899,7 @@ def sparse_attention_chunk(
     packed_gather: bool = False,
     out_vmem: int = 0,
     gather_window_cache: bool = False,
+    order_dep: jax.Array | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -4928,6 +4956,8 @@ def sparse_attention_chunk(
     `out_vmem` (with `lse`; scoped VMEM bytes): the output and lse are VMEM
     arrays and the output does not alias `q` (see
     `sparse_ragged_paged_attention`).
+    `order_dep`: int32 zeros (scalar or [2]) added to the kernel's semaphore
+    index prefetch, so the call waits for whatever computed them.
     """
     if out_vmem and (lse is None or send_world or out_piece is not None):
         raise ValueError("out_vmem needs an lse input and no send layout or piece")
@@ -5210,7 +5240,9 @@ def sparse_attention_chunk(
             kv_lens,
             jnp.array(bounds, jnp.int32),
             # (bi_sem_idx, bo_sem_idx)
-            jnp.zeros((2,), jnp.int32),
+            jnp.zeros((2,), jnp.int32)
+            if order_dep is None
+            else jnp.zeros((2,), jnp.int32) + order_dep,
         )
         if live_views is not None:
             scalar_prefetches += (group_tab,)

@@ -293,17 +293,34 @@ def _operands(monkeypatch, row_pairs, merge, rows, roll=False):
     return got, sorted({tuple(v[0].shape) for v in shards.values()})
 
 
+def _unchunked_merge(monkeypatch):
+    """merge_lse_partials_scatter_heads_vspace's unsplit branch
+    (TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED) behind `_operands`' merge call."""
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED", 1, raising=False)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_RS_OUT_PRECISION", False, raising=False)
+
+    def merge(output, lse, group, chunks, rs_dtype, vspace):
+        monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: group)
+        return cp_mla.merge_lse_partials_scatter_heads_vspace(output, lse, *vspace)
+
+    return merge
+
+
 @pytest.mark.parametrize(
     "path, pieces",
-    [("per_chunk", 0), ("gathered_once", 0), ("gathered_once", 2)],
+    [("per_chunk", 0), ("gathered_once", 0), ("gathered_once", 2), ("unchunked", 0)],
 )
 def test_row_paired_lse_gather_gives_the_row_major_operand_bit_for_bit(
     monkeypatch, path, pieces
 ):
-    merge = {
-        "per_chunk": cp_mla._merge_chunked,
-        "gathered_once": cp_mla._merge_chunked_lse_gathered,
-    }[path]
+    merge = (
+        _unchunked_merge(monkeypatch)
+        if path == "unchunked"
+        else {
+            "per_chunk": cp_mla._merge_chunked,
+            "gathered_once": cp_mla._merge_chunked_lse_gathered,
+        }[path]
+    )
     for k, val in {
         "TPU_DCP_MERGE_CHUNKED_LSE_AG": False,
         "TPU_DCP_MLA_MERGE_PIECES": pieces,

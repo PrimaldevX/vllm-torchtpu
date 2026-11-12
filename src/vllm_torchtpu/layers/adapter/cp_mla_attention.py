@@ -294,15 +294,18 @@ def merge_lse_partials_scatter_heads_vspace(
     chunks = _merge_chunks(output.shape[0])
     if chunks == 1:
         # TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED: the unsplit merge, one lse
-        # gather and one V-space reduce-scatter.
+        # gather and one V-space reduce-scatter. The gather takes row pairs
+        # under TPU_DCP_MERGE_LSE_ROW_PAIRS, as the chunked paths do.
+        vspace = (w_uv, w_uv_scale)
         lse_f32 = lse.to(torch.float32)
+        gather_lse = _gather_lse_row_pairs if _lse_row_pairs(vspace) else _gather_lse
         merged = _weighted_reduce_scatter(
             output,
             lse_f32,
-            _gather_lse(lse_f32, group),
+            gather_lse(lse_f32, group),
             group,
             rs_dtype,
-            vspace=(w_uv, w_uv_scale),
+            vspace=vspace,
         )
         return _retain_rank(merged)
     merged = _merge_chunked(

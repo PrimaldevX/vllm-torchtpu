@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     TPU_MOE_TP_DECODE_MAX_ROWS: int = 0
     TPU_MOE_TP_DECODE_HALF_N_CHUNK: bool = False
+    TPU_MOE_TP_DECODE_GATHER_DOWN: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -1546,6 +1547,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # at 128 rows). Each output column gets the same K-dot and f32 epilogue,
     # so the output bits are the same. Kernel names gain -hnc. Default off.
     "TPU_MOE_TP_DECODE_HALF_N_CHUNK": env_bool("TPU_MOE_TP_DECODE_HALF_N_CHUNK", False),
+    # moe_tp_decode: each expert's second matmul and its f32 accumulation run
+    # on the 8-row groups holding a row routed to it (4 groups = 32 rows per
+    # gathered matmul; more batches when its rows span more groups) instead
+    # of on every row. Each gathered row gets the same row scale, FP8
+    # rounding, K-dot and f32 epilogue, and a row left out would only add +-0
+    # to an accumulator that is never -0, so the output bits are the same
+    # (finite weights and scales). Kernel names gain -gd. Default off.
+    "TPU_MOE_TP_DECODE_GATHER_DOWN": env_bool("TPU_MOE_TP_DECODE_GATHER_DOWN", False),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

@@ -110,7 +110,11 @@ FLAG_CASES = tuple(
     for n_valid in dict.fromkeys((rows, 96, 17, 5))
 )
 FLAG_ROUTES = ("random", "one_expert", "clustered", "spread")
-FLAG_VARIANTS = {"A": dict(half_n_chunk=True)}
+FLAG_VARIANTS = {
+    "A": dict(half_n_chunk=True),
+    "B": dict(gather_down=True),
+    "A+B": dict(half_n_chunk=True, gather_down=True),
+}
 # The same comparison on the incumbent schedule (fast=False).
 FLAG_SLOW_CASES = ((128, 128, "random"), (112, 17, "spread"))
 
@@ -179,6 +183,90 @@ def test_half_n_chunk_applies_above_64_rows_and_names_the_kernel():
     # Where it changes nothing the kernel is the base kernel, name included.
     assert name(m=64, n_ranks=16, half_n_chunk=True) == name(m=64, n_ranks=16)
     assert not name(m=128, n_ranks=16).endswith("-hnc")
+
+
+def test_gather_down_names_the_kernel():
+    name = functools.partial(kernel.kernel_name, 256, h=6144, i=128, shared_inter=128)
+    assert name(m=64, n_ranks=16, gather_down=True).endswith("-gd")
+    assert name(m=128, n_ranks=16, half_n_chunk=True, gather_down=True).endswith(
+        "-hnc-gd"
+    )
+
+
+def test_gathered_second_matmul_rows_round_as_the_full_matmul():
+    # The flag workers compare gather_down with the base kernel bit for bit
+    # in interpret mode, where the matmuls run on this host's XLA. The MXU
+    # gives a row the same K-dot whatever the other rows are; XLA:CPU does
+    # only at some shapes (an FP8 [32, 128] x [128, 512] matmul is summed
+    # over K in two halves, a [64, 128] x [128, 512] one in K order). So the
+    # gathered chunks ([32, 128] x [128, _GATHER_N_CHUNK]) must round as the
+    # full matmul's chunks do at every flag row count, or those checks would
+    # fail on the host's matmul alone.
+    rng = np.random.default_rng(0)
+    i, gn, rows = FLAGS["i"], kernel_impl._GATHER_N_CHUNK, 32
+    lhs = jnp.asarray(rng.standard_normal((max(FLAG_ROWS), i)) * 100, F8)
+    rhs = jnp.asarray(rng.standard_normal((i, kernel_impl._N_CHUNK)) * 50, F8)
+    matmul = jax.jit(lambda a, b: jnp.matmul(a, b, preferred_element_type=F32))
+    gathered = np.asarray(matmul(lhs[:rows], rhs[:, :gn])).view(np.uint32)
+    for m in FLAG_ROWS:
+        for half in (False, True):
+            n_chunk = kernel_impl._n_chunk(m, half)
+            full = np.asarray(matmul(lhs[:m], rhs[:, :n_chunk]))
+            assert np.array_equal(full[:rows, :gn].view(np.uint32), gathered), (
+                m,
+                n_chunk,
+            )
+
+
+def _group_lists(wtab):
+    """Per column, the 8-row groups holding a nonzero weight (numpy)."""
+    groups = wtab.reshape(wtab.shape[0] // 8, 8, wtab.shape[1])
+    hit = (groups != 0).any(axis=1)
+    return [np.flatnonzero(hit[:, col]).tolist() for col in range(wtab.shape[1])]
+
+
+@pytest.mark.parametrize("rows", [16, 80, 112, 128])
+def test_group_table_lists_each_columns_groups_then_the_dummy(rows):
+    rng = np.random.default_rng(rows)
+    e, slots = 256, kernel_impl._group_slots(rows)
+    wtab = np.zeros((rows, e), np.float32)
+    for r in range(rows):
+        wtab[r, rng.choice(e, 8, replace=False)] = rng.uniform(0.05, 0.3, 8)
+    wtab[:, 7] = 0.5  # every group
+    wtab[:, 9] = 0.0  # no group
+    wtab[3, 9] = -0.0  # a signed zero is no weight
+    wtab[rows - 1, 11] = np.nan  # NaN is a nonzero coefficient
+    table = np.full((slots + 1, e), -1, np.int32)
+    kernel_impl._store_group_table(jnp.asarray(wtab), table)
+    for col, want in enumerate(_group_lists(wtab)):
+        count = int(table[slots, col])
+        assert count == len(want), col
+        assert table[:count, col].tolist() == want, col
+        assert (table[count:slots, col] == rows // 8).all(), col
+    assert table[slots, 7] == rows // 8 and table[slots, 9] == 0
+    assert table[slots, 11] >= 1
+
+
+@pytest.mark.parametrize("variant", ["base", *FLAG_VARIANTS])
+def test_vmem_plan_admits_128_rows_with_each_flag(monkeypatch, variant):
+    # GLM-5.2 TP16 at 128 rows. half_n_chunk adds no VMEM; gather_down adds
+    # the owner's dummy group, the gathered rows' source and the group table.
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    gather_down = FLAG_VARIANTS.get(variant, {}).get("gather_down", False)
+    shapes = _glm52_shapes(128)
+    assert kernel.can_use_moe_tp_decode(
+        *shapes, topk=8, n_ranks=N_RANKS, gather_down=gather_down
+    )
+    c, info = GLM52_TP16, _tpu7x()
+    spec = all_reduce.make_spec(N_RANKS, 128, c["h"])
+    plan = functools.partial(
+        kernel_impl._vmem_plan, 128, c["h"], c["i"], c["e"], c["fs"], info, spec
+    )
+    need, limit = plan(gather_down)
+    base_need, _ = plan(False)
+    extra = 8 * c["h"] * 4 + 136 * c["i"] * 4 + 24 * 256 * 4
+    assert need - base_need == (extra if gather_down else 0)
+    assert limit <= info.vmem_capacity_bytes * kernel_impl.VMEM_FRACTION
 
 
 @pytest.mark.parametrize(

@@ -67,6 +67,21 @@ live f32 result is [rows, 256] instead of [rows, 512] (rows / 2 vector
 registers at 512 columns: the whole 64-register file at 128 rows). Each output
 column gets the same K-dot and the same f32 epilogue, so the output bits are
 the same; the kernel name gains -hnc where it applies.
+
+Gathered second matmul (gather_down, TPU_MOE_TP_DECODE_GATHER_DOWN): after
+routing, the vector units list for every routing column the _GROUP-row groups
+holding a row with a nonzero weight there (_store_group_table), and the list
+travels to the scalar core while the shared expert runs. Each ring item then
+runs its second matmul and the f32 accumulation into owner_ref on those groups
+only: _GATHER groups per batch, gathered into one [_GATHER * _GROUP, ic] FP8
+LHS (one FP8 sublane tile), padded with a dummy group of zero rows, in
+_GATHER_N_CHUNK-column output chunks. The first batch is straight-line code;
+an expert whose rows span more groups runs the rest in a loop. Every gathered
+row gets the ops the full matmul gives it (its row scale and FP8 rounding, its
+K-dot, the same f32 epilogue); every row left out has a zero coefficient and
+would only add +-0 to an accumulator that starts at +0 and so is never -0.
+Same output bits for finite weights and scales; the kernel name gains -gd
+(half_n_chunk then changes only the name).
 """
 
 import functools
@@ -105,6 +120,18 @@ _Q_BLOCK = 512
 _NUM_BUFFERS = 6
 # Intermediate columns per ring item (one MXU-wide gate and up chunk).
 _I_CHUNK = 128
+# gather_down: rows per group (one f32 sublane tile) and groups per gathered
+# second-matmul LHS (4 x 8 = 32 rows, one FP8 sublane tile).
+_GROUP = 8
+_GATHER = 4
+# gather_down: output columns per gathered second-matmul chunk. The MXU work
+# is that of _N_CHUNK columns (the same weight tiles, each LHS row pushed
+# once per tile), and the live f32 result is [32, 256]. The interpret-mode
+# checks also need it: XLA:CPU sums an FP8 [32, 128] x [128, 512] matmul
+# over K in two halves of 64 that it adds at the end, but the full
+# [>= 64, 128] x [128, 512] matmul and every [*, 128] x [128, 256] one in K
+# order, so 512-column gathered chunks round differently there.
+_GATHER_N_CHUNK = _N_CHUNK // 2
 
 
 def exact_in_bf16(value: float) -> bool:
@@ -145,7 +172,13 @@ def _n_chunk(m, half_n_chunk):
     return _N_CHUNK // 2 if half_n_chunk and m > 64 else _N_CHUNK
 
 
-def _vmem_plan(m, h, i, num_experts, shared_inter, info, spec):
+def _group_slots(m):
+    """gather_down group-table rows at m rows: the m / _GROUP groups,
+    rounded up to whole _GATHER batches."""
+    return pl.cdiv(m // _GROUP, _GATHER) * _GATHER
+
+
+def _vmem_plan(m, h, i, num_experts, shared_inter, info, spec, gather_down=False):
     """(need_bytes, vmem_limit_bytes), or None if the limit would exceed
     VMEM_FRACTION of the capacity. Whole-array blocks (grid=()), tiles padded.
     `i` is the ring item's column count (_i_chunk of the rank's I)."""
@@ -166,6 +199,12 @@ def _vmem_plan(m, h, i, num_experts, shared_inter, info, spec):
         + t((m, e_pad), f32)  # wtab
         + t((1, e_pad), jnp.int32)  # hits_v
     )
+    if gather_down:
+        fixed += (
+            t((_GROUP, h), f32)  # owner's dummy group
+            + t((m + _GROUP, i), f32)  # the gathered rows' source
+            + t((_group_slots(m) + 1, e_pad), jnp.int32)  # group table
+        )
     slot = t((h, 2 * i), FP8) + t((i, h), FP8) + t((1, 2 * i), f32) + t((1, h), f32)
     need = fixed + _NUM_BUFFERS * slot + all_reduce.vmem_bytes(spec, info)
     limit = int(need * VMEM_HEADROOM)
@@ -186,6 +225,7 @@ def kernel_name(
     pair_rows=0,
     piece_rows=0,
     half_n_chunk=False,
+    gather_down=False,
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -204,6 +244,8 @@ def kernel_name(
         name += f"-pieces_{piece_rows}"
     if _n_chunk(m, half_n_chunk) != _N_CHUNK:
         name += "-hnc"
+    if gather_down:
+        name += "-gd"
     return name
 
 
@@ -222,6 +264,7 @@ def can_use_moe_tp_decode(
     *,
     topk: int,
     n_ranks: int,
+    gather_down: bool = False,
 ) -> bool:
     """Trace-time admission; False means the caller keeps its own path.
 
@@ -267,7 +310,9 @@ def can_use_moe_tp_decode(
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
     spec = all_reduce.make_spec(n_ranks, m, h)
-    plan = _vmem_plan(m, h, _i_chunk(i), num_experts, shared_inter, info, spec)
+    plan = _vmem_plan(
+        m, h, _i_chunk(i), num_experts, shared_inter, info, spec, gather_down
+    )
     return plan is not None
 
 
@@ -383,6 +428,32 @@ def _compact_vector(wtab, e0, local):
     return ids, jnp.sum(loc, axis=1, keepdims=True)
 
 
+def _store_group_table(wtab, grp_ref):
+    """gather_down's routing summary, on the vector units, into grp_ref
+    ([slots + 1, W] int32): for every routing column c, the _GROUP-row groups g
+    (rows g * _GROUP .. g * _GROUP + _GROUP - 1) holding a row whose weight
+    for c is nonzero, ascending, in rows [0, count); the dummy group
+    m / _GROUP in rows [count, slots); count in row slots. A row's weight is
+    nonzero exactly where finish() gives it a nonzero coefficient (coeff ==
+    wtab[row, c]; NaN counts as nonzero in both). All values are small
+    integers, exact in f32."""
+    m, w = wtab.shape
+    groups, slots = m // _GROUP, grp_ref.shape[0] - 1
+    f32 = jnp.float32
+    picked = jnp.where(wtab != 0, 1.0, 0.0)
+    count = jnp.zeros((1, w), f32)
+    ids = [jnp.full((1, w), float(groups), f32) for _ in range(slots)]
+    for g in range(groups):
+        hit = jnp.max(picked[g * _GROUP : (g + 1) * _GROUP], axis=0, keepdims=True)
+        # The j-th listed group of a column is at g >= j.
+        for j in range(min(g + 1, slots)):
+            ids[j] = jnp.where(jnp.logical_and(hit > 0, count == j), float(g), ids[j])
+        count = count + hit
+    for j in range(slots):
+        grp_ref[j : j + 1, :] = ids[j].astype(jnp.int32)
+    grp_ref[slots : slots + 1, :] = count.astype(jnp.int32)
+
+
 def _unused(fn):
     """Decorator that leaves fn untraced (the schedule not selected)."""
     return fn
@@ -474,7 +545,14 @@ def _kernel(
     ar_spec,
     fast=False,
     half_n_chunk=False,
+    gather_down=False,
 ):
+    # gather_down's scratch comes first in *ar_scr: the gathered rows'
+    # source, the group table (VMEM, SMEM) and its DMA semaphore.
+    gd_scr, ar_scr = (
+        ar_scr[: 4 if gather_down else 0],
+        ar_scr[4 if gather_down else 0 :],
+    )
     all_reduce.prologue(ar_spec)
     m, h = x_ref.shape
     i = w2_hbm.shape[1]  # this rank's I
@@ -534,6 +612,15 @@ def _kernel(
         wtab_ref[...] = _route(scores_ref[...], bias_ref[...], n_valid, topk=topk)
         store_hits()
         copy_hits()
+
+    if gather_down:
+        # From the final routing table; on its way to SMEM while the shared
+        # expert and the x quantization run.
+        mid_ref, grp_v_ref, grp_s_ref, grp_sem = gd_scr
+        slots = grp_v_ref.shape[0] - 1
+        _store_group_table(wtab_ref[...], grp_v_ref)
+        grp_copy = pltpu.make_async_copy(grp_v_ref, grp_s_ref, grp_sem.at[0])
+        grp_copy.start()
 
     def active(j):
         """Local id of the j-th active expert."""
@@ -632,11 +719,15 @@ def _kernel(
     # purpose, each copy as its matmuls quantize it with this kernel off: per
     # row for the shared expert (xla_quantized_matmul), per _Q_BLOCK columns
     # for the routed experts (gmm_v2).
-    owner_ref[...] = jnp.zeros((m, h), jnp.float32)
+    owner_ref[...] = jnp.zeros(owner_ref.shape, jnp.float32)
     sxq, sxs = quantize_block(x_ref[...], axis=1, target_dtype=FP8)
     sxq_ref[...] = sxq
     _shared_expert(sxq_ref, sxs, sw13_ref, ss13_ref, sw2_ref, ss2_ref, shared_ref)
     _quantize_blocks(x_ref[...], xq_ref, xs_ref)
+    if gather_down:
+        # The dummy group's rows: the padding of every gathered batch.
+        mid_ref[pl.ds(m, _GROUP), :] = jnp.zeros((_GROUP, ic), jnp.float32)
+        grp_copy.wait()
 
     expert_columns = lax.broadcasted_iota(jnp.int32, wtab_ref.shape, 1)
     lanes = xs_ref.shape[-1]
@@ -673,6 +764,9 @@ def _kernel(
         # Mask, not multiply: a padded row with non-finite hidden would give
         # NaN * 0 = NaN. Rows this expert does not own contribute exactly 0.
         mid = jnp.where(coeff != 0, act.astype(jnp.float32) * coeff, 0.0)
+        if gather_down:
+            down_gathered(slot, e, mid)
+            return
         ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
         mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(FP8)
         for n in range(0, h, n_chunk):
@@ -684,6 +778,45 @@ def _kernel(
             owner_ref[:, n : n + n_chunk] += (
                 acc2 * s2_ref[slot, :, n : n + n_chunk] * ms
             )
+
+    def down_gathered(slot, e, mid):
+        """finish()'s second matmul and accumulation on the groups listed for
+        local expert e (gather_down), _GATHER groups per batch. Each gathered
+        row gets finish()'s ops in the same order (row scale, FP8 rounding,
+        K-dot, (acc2 * s2) * ms, one f32 add into owner_ref); rows of listed
+        groups that did not pick e add +-0 as they do in finish()."""
+        mid_ref[pl.ds(0, m), :] = mid
+        col = e0 + e
+        count = grp_s_ref[slots, col]
+        gn = _GATHER_N_CHUNK
+
+        def batch(b):
+            groups = [grp_s_ref[b * _GATHER + j, col] for j in range(_GATHER)]
+            rows = [pl.ds(pl.multiple_of(g * _GROUP, _GROUP), _GROUP) for g in groups]
+            mid_b = jnp.concatenate([mid_ref[r, :] for r in rows], axis=0)
+            ms = jnp.max(jnp.abs(mid_b), axis=1, keepdims=True) / FP8_MAX
+            mq = (mid_b * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(FP8)
+            for n in range(0, h, gn):
+                acc2 = jnp.matmul(
+                    mq,
+                    w2_ref[slot, :, n : n + gn],
+                    preferred_element_type=jnp.float32,
+                )
+                for j, r in enumerate(rows):
+                    part = slice(j * _GROUP, (j + 1) * _GROUP)
+                    owner_ref[r, pl.ds(n, gn)] += (
+                        acc2[part] * s2_ref[slot, :, n : n + gn] * ms[part]
+                    )
+
+        # An active expert has a routed row, so its first batch is never
+        # empty: straight-line, beside the next item's gate_up.
+        batch(0)
+
+        def more(b, carry):
+            batch(b)
+            return carry
+
+        lax.fori_loop(1, lax.div(count + _GATHER - 1, _GATHER), more, 0)
 
     def ring_step(step, acc1, refill):
         """Wait for item step + 1, issue its gate_up, finish item step, and
@@ -752,7 +885,11 @@ def _kernel(
         ar_spec,
         rank,
         n_valid,
-        _combine(owner_ref[...], shared_ref[...], routed_scale),
+        _combine(
+            owner_ref[pl.ds(0, m), :] if gather_down else owner_ref[...],
+            shared_ref[...],
+            routed_scale,
+        ),
         out_ref,
         ar_scr,
     )
@@ -769,6 +906,7 @@ def _kernel(
         "ag_pairs",
         "exchange_pieces",
         "half_n_chunk",
+        "gather_down",
     ),
 )
 def moe_tp_decode(
@@ -795,6 +933,7 @@ def moe_tp_decode(
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
     half_n_chunk: bool = False,
+    gather_down: bool = False,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP ranks.
 
@@ -833,6 +972,10 @@ def moe_tp_decode(
       half_n_chunk: above 64 rows, second-matmul output chunks of
         _N_CHUNK // 2 columns (TPU_MOE_TP_DECODE_HALF_N_CHUNK). Same output
         bits.
+      gather_down: the second matmul and its accumulation on the 8-row groups
+        that hold a row routed to the expert only
+        (TPU_MOE_TP_DECODE_GATHER_DOWN). Same output bits for finite weights
+        and scales.
 
     Returns:
       bf16(sum over ranks of each rank's shared + routed_scale * routed),
@@ -851,7 +994,7 @@ def moe_tp_decode(
     info = pltpu.get_tpu_info()
     ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
     ic = _i_chunk(i)
-    plan = _vmem_plan(m, h, ic, num_experts, shared_inter, info, ar_spec)
+    plan = _vmem_plan(m, h, ic, num_experts, shared_inter, info, ar_spec, gather_down)
     if plan is None:
         raise ValueError("moe_tp_decode does not fit VMEM; check can_use_moe_tp_decode")
     _, limit = plan
@@ -908,6 +1051,7 @@ def moe_tp_decode(
             ar_spec=ar_spec,
             fast=fast,
             half_n_chunk=half_n_chunk,
+            gather_down=gather_down,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -926,7 +1070,7 @@ def moe_tp_decode(
                 pltpu.VMEM((m, h), FP8),
                 pltpu.VMEM((m, h), FP8),
                 pltpu.VMEM((h // _Q_BLOCK, m, info.num_lanes), jnp.bfloat16),
-                pltpu.VMEM((m, h), jnp.float32),
+                pltpu.VMEM((m + _GROUP if gather_down else m, h), jnp.float32),
                 pltpu.VMEM((m, h), jnp.float32),
                 pltpu.VMEM((m, e_pad), jnp.float32),
                 pltpu.VMEM((4 if fast else 1, e_pad), jnp.int32),
@@ -935,6 +1079,16 @@ def moe_tp_decode(
                 pltpu.SemaphoreType.DMA((nb, 4 if i == ic else 6)),
                 pltpu.SemaphoreType.DMA((4,)),
                 pltpu.SemaphoreType.DMA((1,)),
+                *(
+                    [
+                        pltpu.VMEM((m + _GROUP, ic), jnp.float32),
+                        pltpu.VMEM((_group_slots(m) + 1, e_pad), jnp.int32),
+                        pltpu.SMEM((_group_slots(m) + 1, e_pad), jnp.int32),
+                        pltpu.SemaphoreType.DMA((1,)),
+                    ]
+                    if gather_down
+                    else []
+                ),
                 *all_reduce.scratch_shapes(ar_spec),
             ],
         ),
@@ -953,6 +1107,7 @@ def moe_tp_decode(
             ar_spec.pair_rows,
             ar_spec.piece_rows,
             half_n_chunk,
+            gather_down,
         ),
     )(
         *metas,

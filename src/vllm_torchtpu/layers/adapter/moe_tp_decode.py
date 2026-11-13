@@ -175,6 +175,10 @@ class _OpStatics:
     # TPU_MOE_TP_DECODE_HALF_N_CHUNK: above 64 rows, the kernel's second
     # matmul in 256-column output chunks instead of 512. Same bits.
     half_n_chunk: bool = False
+    # TPU_MOE_TP_DECODE_GATHER_DOWN: the kernel's second matmul and its
+    # accumulation on the 8-row groups holding the expert's rows only. Same
+    # bits (finite weights and scales).
+    gather_down: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -351,6 +355,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     hidden = layer.w13_weight.shape[1]
     experts = layer.global_num_experts
     topk = int(cfg.experts_per_token)
+    gather_down = bool(envs.TPU_MOE_TP_DECODE_GATHER_DOWN)
     weights = (
         layer.e_score_correction_bias,
         layer.w13_weight,
@@ -369,6 +374,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             *(_sds(t) for t in weights),
             topk=topk,
             n_ranks=n_ranks,
+            gather_down=gather_down,
         )
     )
     if not rows:
@@ -396,6 +402,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         exchange_pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
         pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
         half_n_chunk=bool(envs.TPU_MOE_TP_DECODE_HALF_N_CHUNK),
+        gather_down=gather_down,
     )
     return _Admitted(
         shared=shared,
@@ -584,7 +591,13 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             xp = jnp.pad(x, ((0, m - n), (0, 0)))
             sp = jnp.pad(scores, ((0, m - n), (0, 0)))
             if _kernel_row_ok(m) and kernel.can_use_moe_tp_decode(
-                xp, sp, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+                xp,
+                sp,
+                bias,
+                *weights,
+                topk=statics.topk,
+                n_ranks=n_ranks,
+                gather_down=statics.gather_down,
             ):
                 return kernel.moe_tp_decode(
                     xp,
@@ -602,9 +615,16 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     ag_pairs=statics.ag_pairs,
                     exchange_pieces=statics.exchange_pieces,
                     half_n_chunk=statics.half_n_chunk,
+                    gather_down=statics.gather_down,
                 )[:n]
         if _kernel_row_ok(n) and kernel.can_use_moe_tp_decode(
-            x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+            x,
+            scores,
+            bias,
+            *weights,
+            topk=statics.topk,
+            n_ranks=n_ranks,
+            gather_down=statics.gather_down,
         ):
             return kernel.moe_tp_decode(
                 x,
@@ -622,6 +642,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 ag_pairs=statics.ag_pairs,
                 exchange_pieces=statics.exchange_pieces,
                 half_n_chunk=statics.half_n_chunk,
+                gather_down=statics.gather_down,
             )
         if statics.prefill_above is not None and n > statics.prefill_above:
             return _prefill_chain(

@@ -13,6 +13,7 @@ VMEM limits or TPU timing.
 
 import contextlib
 import dataclasses
+import functools
 import io
 import json
 import math
@@ -95,6 +96,23 @@ TOLERANCE = dict(rel_l2=0.06, cos=0.998)
 # 0 to 5e-5 (a few elements one bf16 ulp apart); one scale per row of the
 # routed x instead of per 512 columns gives 0.19 on the outlier case.
 EXPECTED_REL_L2 = 1e-3
+# TPU_MOE_TP_DECODE_HALF_N_CHUNK (A) and _GATHER_DOWN (B): bitwise against the
+# base kernel. h = 1024, so a half chunk changes the chunk count (2 -> 4); 32
+# experts at top-4, so routes can stay inside few 8-row groups (clustered) or
+# put every expert in every group (spread); 4 ranks, since neither flag
+# touches the all-reduce. n_valid 96 on 64 rows is clamped to 64.
+FLAGS = dict(h=1024, e=32, i=128, fs=128, topk=4)
+FLAG_RANKS = 4
+FLAG_ROWS = (64, 96, 112, 128)
+FLAG_CASES = tuple(
+    (rows, n_valid)
+    for rows in FLAG_ROWS
+    for n_valid in dict.fromkeys((rows, 96, 17, 5))
+)
+FLAG_ROUTES = ("random", "one_expert", "clustered", "spread")
+FLAG_VARIANTS = {"A": dict(half_n_chunk=True)}
+# The same comparison on the incumbent schedule (fast=False).
+FLAG_SLOW_CASES = ((128, 128, "random"), (112, 17, "spread"))
 
 
 def _tpu7x():
@@ -152,9 +170,20 @@ def test_expert_range_kernel_name(monkeypatch):
     )
 
 
+def test_half_n_chunk_applies_above_64_rows_and_names_the_kernel():
+    n_chunk = kernel_impl._n_chunk
+    assert [n_chunk(m, True) for m in (16, 64, 80, 128)] == [512, 512, 256, 256]
+    assert [n_chunk(m, False) for m in (64, 128)] == [512, 512]
+    name = functools.partial(kernel.kernel_name, 256, h=6144, i=128, shared_inter=128)
+    assert name(m=128, n_ranks=16, half_n_chunk=True).endswith("-hnc")
+    # Where it changes nothing the kernel is the base kernel, name included.
+    assert name(m=64, n_ranks=16, half_n_chunk=True) == name(m=64, n_ranks=16)
+    assert not name(m=128, n_ranks=16).endswith("-hnc")
+
+
 @pytest.mark.parametrize(
     "rows, admitted",
-    [(16, True), (32, True), (64, True), (8, False), (48, False), (128, False)],
+    [(16, True), (32, True), (64, True), (128, True), (8, False), (48, False)],
 )
 def test_admits_the_decode_buckets_at_glm52_shapes(monkeypatch, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
@@ -521,6 +550,75 @@ def test_expert_range_op_body_psums_the_ep_path(ep_on_16_devices):
     case = ep_on_16_devices["body_kernel_vs_chain"]
     assert case["rel_l2_vs_chain"] <= TOLERANCE["rel_l2"], case
     assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
+
+
+def _run_flag_workers():
+    """The flag worker once per row count, in parallel processes on
+    FLAG_RANKS CPU devices each; their merged results."""
+    flags = os.environ.get("XLA_FLAGS", "")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={FLAG_RANKS}"
+        " --xla_allow_excess_precision=false",
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, __file__, "flags", str(rows)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for rows in FLAG_ROWS
+    ]
+    merged = {"cases": {}, "slow": {}, "reference": {}}
+    for proc in procs:
+        out, err = proc.communicate(timeout=3000)
+        lines = [ln for ln in out.splitlines() if ln.startswith("RESULT ")]
+        assert proc.returncode == 0 and lines, out[-3000:] + err[-3000:]
+        for key, value in json.loads(lines[-1][len("RESULT ") :]).items():
+            merged[key].update(value)
+    return merged
+
+
+@pytest.fixture(scope="module")
+def flags_on_4_devices():
+    return _run_flag_workers()
+
+
+@pytest.mark.parametrize("variant", list(FLAG_VARIANTS))
+@pytest.mark.parametrize("route", FLAG_ROUTES)
+@pytest.mark.parametrize("rows, n_valid", FLAG_CASES)
+def test_flag_is_bitwise_against_the_base_kernel(
+    flags_on_4_devices, rows, n_valid, route, variant
+):
+    case = flags_on_4_devices["cases"][f"{rows}:{n_valid}:{route}"]
+    assert case["base"]["ranks_identical"], case
+    assert case["base"]["padding_rows_positive_zero"], case
+    assert not case["base"]["races_found"], case
+    got = case[variant]
+    assert got["bitwise"] and not got["races_found"], case
+
+
+@pytest.mark.parametrize("variant", list(FLAG_VARIANTS))
+@pytest.mark.parametrize("rows, n_valid, route", FLAG_SLOW_CASES)
+def test_flag_is_bitwise_on_the_incumbent_schedule(
+    flags_on_4_devices, rows, n_valid, route, variant
+):
+    got = flags_on_4_devices["slow"][f"{rows}:{n_valid}:{route}"][variant]
+    assert got["bitwise"] and not got["races_found"], got
+
+
+@pytest.mark.parametrize("rows", FLAG_ROWS)
+def test_base_kernel_matches_the_references_at_flag_shapes(flags_on_4_devices, rows):
+    # The kernel the flags are compared against, at every flag row count:
+    # against the f32 reference and against _expected (its roundings).
+    case = flags_on_4_devices["reference"][str(rows)]
+    assert case["nan"] == 0, case
+    assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
+    assert case["cos"] >= TOLERANCE["cos"], case
+    assert case["expected_rel_l2"] <= EXPECTED_REL_L2, case
 
 
 # ---------------------------------------------------------------------------
@@ -1246,10 +1344,162 @@ def _ep_worker():
     print("RESULT " + json.dumps(result))
 
 
+def _flag_route(route, x, gate, rows, c, seed=0):
+    """(scores, bias) for the flag checks. random: sigmoid of x @ gate with
+    a small random bias. Otherwise every row's top-k is set by hand (distinct
+    values, no ties): one_expert, every row picks expert 0 (the rest at
+    random), so expert 0 has rows in every 8-row group; clustered, every row
+    of 8-row group g picks the same k experts (k g + j) % e, so an expert
+    has rows in few groups; spread, row r picks (k r + j) % e, so with
+    e = 8 k every expert has exactly one row in every group."""
+    e, k = c["e"], c["topk"]
+    rng = np.random.default_rng(seed)
+    if route == "random":
+        bias = rng.uniform(-0.05, 0.05, (e,)).astype(np.float32)
+        return jax.nn.sigmoid(x.astype(jnp.float32) @ gate.T), jnp.asarray(bias)
+    scores = rng.uniform(0.0, 0.5, (rows, e)).astype(np.float32)
+    top = (0.9 + 0.01 * np.arange(k)).astype(np.float32)
+    for r in range(rows):
+        if route == "one_expert":
+            cols = [0, *rng.choice(np.arange(1, e), k - 1, replace=False)]
+        elif route == "clustered":
+            cols = [(k * (r // 8) + j) % e for j in range(k)]
+        else:
+            cols = [(k * r + j) % e for j in range(k)]
+        scores[r, cols] = top
+    return jnp.asarray(scores), jnp.zeros((e,), jnp.float32)
+
+
+def _flags_worker(rows):
+    """FLAG_VARIANTS against the base kernel at one row count, on
+    FLAG_RANKS CPU devices: every (n_valid, route) of FLAG_CASES x
+    FLAG_ROUTES on the fast schedule, FLAG_SLOW_CASES on the incumbent one,
+    and the base kernel against the references."""
+    from jax._src.pallas.mosaic import tpu_info
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    pltpu.get_tpu_info = _tpu7x
+    tpu_info.get_tpu_info = _tpu7x
+    c, n = FLAGS, FLAG_RANKS
+    devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
+    assert len(devices) == n, devices
+    mesh = Mesh(np.asarray(devices), ("d",))
+    keys = jax.random.split(jax.random.key(3), n + 3)
+    ranks = [_rank_weights(keys[r], c) for r in range(n)]
+    stacked = [jnp.concatenate(ws, axis=0) for ws in zip(*ranks, strict=True)]
+    gate = jax.random.normal(keys[-1], (c["e"], c["h"])) / math.sqrt(c["h"])
+    rank_ids = jnp.arange(n, dtype=jnp.int32).reshape(n, 1)
+    specs = (P("d"), P("d"), P(), P(), P("d")) + (P("d"),) * 8
+
+    def build(fast, **flag):
+        def body(x, scores, b, n_valid, rank, *weights):
+            return kernel.moe_tp_decode(
+                x,
+                scores,
+                b,
+                n_valid[0],
+                rank.reshape(()),
+                *weights,
+                routed_scale=ROUTED_SCALE,
+                topk=c["topk"],
+                n_ranks=n,
+                fast=fast,
+                **flag,
+            )
+
+        return jax.jit(
+            jax.shard_map(
+                body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+            )
+        )
+
+    runs = {
+        fast: {
+            "base": build(fast),
+            **{v: build(fast, **f) for v, f in FLAG_VARIANTS.items()},
+        }
+        for fast in (True, False)
+    }
+    x = jax.random.normal(keys[-3], (rows, c["h"])).astype(jnp.bfloat16)
+
+    def operands(route, n_valid):
+        scores, bias = _flag_route(route, x, gate, rows, c)
+        ops = (
+            jnp.tile(x, (n, 1)),
+            jnp.tile(scores, (n, 1)),
+            bias,
+            jnp.asarray([n_valid], jnp.int32),
+            rank_ids,
+            *stacked,
+        )
+        return (
+            scores,
+            bias,
+            [
+                jax.device_put(a, NamedSharding(mesh, s))
+                for a, s in zip(ops, specs, strict=True)
+            ],
+        )
+
+    def compare(fast, route, n_valid):
+        _, _, ops = operands(route, n_valid)
+        base, races = _interpret(runs[fast]["base"], *ops)
+        out = base.reshape(n, rows, c["h"]).astype(np.float32)
+        bits = out.view(np.uint32)
+        pad = out[:, min(n_valid, rows) :]
+        case = {
+            "base": dict(
+                ranks_identical=bool((bits == bits[0]).all()),
+                padding_rows_positive_zero=bool(np.all((pad == 0) & ~np.signbit(pad))),
+                races_found=races,
+            )
+        }
+        for variant in FLAG_VARIANTS:
+            got, got_races = _interpret(runs[fast][variant], *ops)
+            case[variant] = dict(
+                bitwise=bool(np.array_equal(got.view(np.uint16), base.view(np.uint16))),
+                races_found=got_races,
+            )
+        return case, base
+
+    result = {"cases": {}, "slow": {}, "reference": {}}
+    for case_rows, n_valid in FLAG_CASES:
+        if case_rows != rows:
+            continue
+        for route in FLAG_ROUTES:
+            case, base = compare(True, route, n_valid)
+            result["cases"][f"{rows}:{n_valid}:{route}"] = case
+            if (route, n_valid) == ("random", rows):
+                scores, bias, _ = operands(route, n_valid)
+                got = base.reshape(n, rows, c["h"])[0].astype(np.float64)
+                want = _reference(x, scores, bias, rows, ranks, c).astype(np.float64)
+                exp = _expected(x, scores, bias, rows, ranks, c).astype(np.float64)
+                result["reference"][str(rows)] = dict(
+                    nan=int(np.isnan(got).sum()),
+                    rel_l2=float(np.linalg.norm(got - want) / np.linalg.norm(want)),
+                    cos=float(
+                        np.vdot(got, want)
+                        / (np.linalg.norm(got) * np.linalg.norm(want))
+                    ),
+                    expected_rel_l2=float(
+                        np.linalg.norm(got - exp) / np.linalg.norm(exp)
+                    ),
+                )
+    for case_rows, n_valid, route in FLAG_SLOW_CASES:
+        if case_rows == rows:
+            result["slow"][f"{rows}:{n_valid}:{route}"] = compare(
+                False, route, n_valid
+            )[0]
+    print("RESULT " + json.dumps(result))
+
+
 if __name__ == "__main__":
     # Around everything: pallas_call reads the mode when it is built.
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
         if sys.argv[1:] == ["ep"]:
             _ep_worker()
+        elif sys.argv[1:2] == ["flags"]:
+            _flags_worker(int(sys.argv[2]))
         else:
             _worker(sys.argv[1])

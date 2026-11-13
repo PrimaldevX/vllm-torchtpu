@@ -60,6 +60,13 @@ local experts are compacted, and a ring item is one (expert, _I_CHUNK-column
 chunk of I) pair: the gate and up chunks of w13 and the matching w2 rows, so
 VMEM per slot is the TP16 slot whatever I is. The all-reduce still sums every
 rank, so each rank's partial covers its experts x its columns.
+
+Half output chunks (half_n_chunk, TPU_MOE_TP_DECODE_HALF_N_CHUNK): above 64
+rows the second matmul runs on _N_CHUNK // 2 output columns at a time, so its
+live f32 result is [rows, 256] instead of [rows, 512] (rows / 2 vector
+registers at 512 columns: the whole 64-register file at 128 rows). Each output
+column gets the same K-dot and the same f32 epilogue, so the output bits are
+the same; the kernel name gains -hnc where it applies.
 """
 
 import functools
@@ -132,6 +139,12 @@ def _i_chunk(i):
     return min(i, _I_CHUNK)
 
 
+def _n_chunk(m, half_n_chunk):
+    """Output columns per second-matmul chunk at m rows (half_n_chunk: half
+    of _N_CHUNK above 64 rows)."""
+    return _N_CHUNK // 2 if half_n_chunk and m > 64 else _N_CHUNK
+
+
 def _vmem_plan(m, h, i, num_experts, shared_inter, info, spec):
     """(need_bytes, vmem_limit_bytes), or None if the limit would exceed
     VMEM_FRACTION of the capacity. Whole-array blocks (grid=()), tiles padded.
@@ -172,6 +185,7 @@ def kernel_name(
     fast=False,
     pair_rows=0,
     piece_rows=0,
+    half_n_chunk=False,
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -188,6 +202,8 @@ def kernel_name(
         name += f"-pairs_{pair_rows}"
     if piece_rows:
         name += f"-pieces_{piece_rows}"
+    if _n_chunk(m, half_n_chunk) != _N_CHUNK:
+        name += "-hnc"
     return name
 
 
@@ -457,6 +473,7 @@ def _kernel(
     routed_scale,
     ar_spec,
     fast=False,
+    half_n_chunk=False,
 ):
     all_reduce.prologue(ar_spec)
     m, h = x_ref.shape
@@ -623,6 +640,7 @@ def _kernel(
 
     expert_columns = lax.broadcasted_iota(jnp.int32, wtab_ref.shape, 1)
     lanes = xs_ref.shape[-1]
+    n_chunk = _n_chunk(m, half_n_chunk)
 
     def gate_up(slot):
         # gmm_v2's quantized matmul: one partial product per _Q_BLOCK rows of
@@ -657,14 +675,14 @@ def _kernel(
         mid = jnp.where(coeff != 0, act.astype(jnp.float32) * coeff, 0.0)
         ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
         mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(FP8)
-        for n in range(0, h, _N_CHUNK):
+        for n in range(0, h, n_chunk):
             acc2 = jnp.matmul(
                 mq,
-                w2_ref[slot, :, n : n + _N_CHUNK],
+                w2_ref[slot, :, n : n + n_chunk],
                 preferred_element_type=jnp.float32,
             )
-            owner_ref[:, n : n + _N_CHUNK] += (
-                acc2 * s2_ref[slot, :, n : n + _N_CHUNK] * ms
+            owner_ref[:, n : n + n_chunk] += (
+                acc2 * s2_ref[slot, :, n : n + n_chunk] * ms
             )
 
     def ring_step(step, acc1, refill):
@@ -750,6 +768,7 @@ def _kernel(
         "hbm_operands",
         "ag_pairs",
         "exchange_pieces",
+        "half_n_chunk",
     ),
 )
 def moe_tp_decode(
@@ -775,6 +794,7 @@ def moe_tp_decode(
     hbm_operands: bool = False,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
+    half_n_chunk: bool = False,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP ranks.
 
@@ -810,6 +830,9 @@ def moe_tp_decode(
       exchange_pieces: the all-reduce's trim and full paths that exchange at
         least this many rows exchange by lane-group piece, overlapping the
         reduce-scatter and the all-gather (0: none). Same output bits.
+      half_n_chunk: above 64 rows, second-matmul output chunks of
+        _N_CHUNK // 2 columns (TPU_MOE_TP_DECODE_HALF_N_CHUNK). Same output
+        bits.
 
     Returns:
       bf16(sum over ranks of each rank's shared + routed_scale * routed),
@@ -884,6 +907,7 @@ def moe_tp_decode(
             routed_scale=float(routed_scale),
             ar_spec=ar_spec,
             fast=fast,
+            half_n_chunk=half_n_chunk,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -928,6 +952,7 @@ def moe_tp_decode(
             fast,
             ar_spec.pair_rows,
             ar_spec.piece_rows,
+            half_n_chunk,
         ),
     )(
         *metas,

@@ -140,6 +140,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     TPU_MOE_TP_DECODE_MAX_ROWS: int = 0
+    TPU_MOE_TP_DECODE_HALF_N_CHUNK: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -1539,6 +1540,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel row count (ROW_BUCKETS, up to 192). 96 = the row counts before
     # 112-192 were admitted, which expert-parallel decode runs measured.
     "TPU_MOE_TP_DECODE_MAX_ROWS": env_nonnegative_int("TPU_MOE_TP_DECODE_MAX_ROWS", 0),
+    # moe_tp_decode: above 64 rows, the second matmul runs on 256 output
+    # columns at a time instead of 512, so its live f32 result is [rows, 256]
+    # ([rows, 512] is rows / 2 vector registers: the whole 64-register file
+    # at 128 rows). Each output column gets the same K-dot and f32 epilogue,
+    # so the output bits are the same. Kernel names gain -hnc. Default off.
+    "TPU_MOE_TP_DECODE_HALF_N_CHUNK": env_bool("TPU_MOE_TP_DECODE_HALF_N_CHUNK", False),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

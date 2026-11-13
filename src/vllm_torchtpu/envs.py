@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_MAX_ROWS: int = 0
     TPU_MOE_TP_DECODE_HALF_N_CHUNK: bool = False
     TPU_MOE_TP_DECODE_GATHER_DOWN: bool = False
+    TPU_MOE_TP_DECODE_MXU_ORDER: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -1555,6 +1556,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # to an accumulator that is never -0, so the output bits are the same
     # (finite weights and scales). Kernel names gain -gd. Default off.
     "TPU_MOE_TP_DECODE_GATHER_DOWN": env_bool("TPU_MOE_TP_DECODE_GATHER_DOWN", False),
+    # moe_tp_decode: each ring step interleaves the next expert's gate_up
+    # blocks with the current expert's second-matmul chunks in program order,
+    # so the second matmul (and the f32 accumulation that needs it) does not
+    # wait behind the whole gate_up on the in-order MXU; the row scales are
+    # staged in VMEM. Every value gets the same ops in the same order, so the
+    # output bits are the same. Kernel names gain -mo. No effect with
+    # TPU_MOE_TP_DECODE_GATHER_DOWN. Default off.
+    "TPU_MOE_TP_DECODE_MXU_ORDER": env_bool("TPU_MOE_TP_DECODE_MXU_ORDER", False),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

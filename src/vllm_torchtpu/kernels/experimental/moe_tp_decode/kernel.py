@@ -82,6 +82,22 @@ K-dot, the same f32 epilogue); every row left out has a zero coefficient and
 would only add +-0 to an accumulator that starts at +0 and so is never -0.
 Same output bits for finite weights and scales; the kernel name gains -gd
 (half_n_chunk then changes only the name).
+
+MXU-order ring step (mxu_order, TPU_MOE_TP_DECODE_MXU_ORDER): the MXU runs
+matmuls in program order, so with gate_up(next) issued before finish(current)
+the current expert's second matmul, and the owner_ref updates that need its
+result, wait behind every gate_up block of the next expert: an MXU phase with
+the vector units mostly idle, then a vector phase with the MXU idle. With
+mxu_order a ring step first computes the current expert's coefficients, SiLU,
+row scales and FP8 LHS, then for each _Q_BLOCK k issues the next expert's
+gate_up block k followed by the second-matmul chunks over the same span of
+columns and their owner_ref updates. The row scales are staged lane-broadcast
+in VMEM and read per chunk, so they hold no vector registers across the step.
+Every value gets the same ops in the same order (gate_up still sums its
+blocks in k order, each owner_ref chunk gets the same (acc2 * s2) * ms add,
+the experts come in the same order); only independent work moves, so the
+output bits are the same. The kernel name gains -mo; gather_down keeps its own
+second matmul and ignores mxu_order.
 """
 
 import functools
@@ -178,7 +194,9 @@ def _group_slots(m):
     return pl.cdiv(m // _GROUP, _GATHER) * _GATHER
 
 
-def _vmem_plan(m, h, i, num_experts, shared_inter, info, spec, gather_down=False):
+def _vmem_plan(
+    m, h, i, num_experts, shared_inter, info, spec, gather_down=False, mxu_order=False
+):
     """(need_bytes, vmem_limit_bytes), or None if the limit would exceed
     VMEM_FRACTION of the capacity. Whole-array blocks (grid=()), tiles padded.
     `i` is the ring item's column count (_i_chunk of the rank's I)."""
@@ -205,6 +223,8 @@ def _vmem_plan(m, h, i, num_experts, shared_inter, info, spec, gather_down=False
             + t((m + _GROUP, i), f32)  # the gathered rows' source
             + t((_group_slots(m) + 1, e_pad), jnp.int32)  # group table
         )
+    elif mxu_order:
+        fixed += t((m, info.num_lanes), f32)  # the staged row scales
     slot = t((h, 2 * i), FP8) + t((i, h), FP8) + t((1, 2 * i), f32) + t((1, h), f32)
     need = fixed + _NUM_BUFFERS * slot + all_reduce.vmem_bytes(spec, info)
     limit = int(need * VMEM_HEADROOM)
@@ -226,6 +246,7 @@ def kernel_name(
     piece_rows=0,
     half_n_chunk=False,
     gather_down=False,
+    mxu_order=False,
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -246,6 +267,8 @@ def kernel_name(
         name += "-hnc"
     if gather_down:
         name += "-gd"
+    elif mxu_order:
+        name += "-mo"
     return name
 
 
@@ -265,6 +288,7 @@ def can_use_moe_tp_decode(
     topk: int,
     n_ranks: int,
     gather_down: bool = False,
+    mxu_order: bool = False,
 ) -> bool:
     """Trace-time admission; False means the caller keeps its own path.
 
@@ -311,7 +335,7 @@ def can_use_moe_tp_decode(
         return False
     spec = all_reduce.make_spec(n_ranks, m, h)
     plan = _vmem_plan(
-        m, h, _i_chunk(i), num_experts, shared_inter, info, spec, gather_down
+        m, h, _i_chunk(i), num_experts, shared_inter, info, spec, gather_down, mxu_order
     )
     return plan is not None
 
@@ -546,12 +570,17 @@ def _kernel(
     fast=False,
     half_n_chunk=False,
     gather_down=False,
+    mxu_order=False,
 ):
     # gather_down's scratch comes first in *ar_scr: the gathered rows'
-    # source, the group table (VMEM, SMEM) and its DMA semaphore.
-    gd_scr, ar_scr = (
-        ar_scr[: 4 if gather_down else 0],
-        ar_scr[4 if gather_down else 0 :],
+    # source, the group table (VMEM, SMEM) and its DMA semaphore; then
+    # mxu_order's staged row scales (not with gather_down, which ignores it).
+    interleave = mxu_order and not gather_down
+    n_gd, n_mo = (4 if gather_down else 0), (1 if interleave else 0)
+    gd_scr, mo_scr, ar_scr = (
+        ar_scr[:n_gd],
+        ar_scr[n_gd : n_gd + n_mo],
+        ar_scr[n_gd + n_mo :],
     )
     all_reduce.prologue(ar_spec)
     m, h = x_ref.shape
@@ -733,6 +762,20 @@ def _kernel(
     lanes = xs_ref.shape[-1]
     n_chunk = _n_chunk(m, half_n_chunk)
 
+    def gate_up_block(slot, k, w_scale, acc):
+        """gate_up's block k: acc plus the bf16 partial product of x's
+        columns [k, k + _Q_BLOCK) and the same rows of w1, times the x
+        block's scales and then the weight scales."""
+        part = jnp.matmul(
+            xq_ref[:, k : k + _Q_BLOCK],
+            w1_ref[slot, k : k + _Q_BLOCK, :],
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+        part *= jnp.concatenate([xs_ref[k // _Q_BLOCK]] * (2 * ic // lanes), axis=1)
+        part *= w_scale
+        acc += part
+        return acc
+
     def gate_up(slot):
         # gmm_v2's quantized matmul: one partial product per _Q_BLOCK rows of
         # w1, rounded to bf16, times its x block's scales and then the weight
@@ -740,17 +783,11 @@ def _kernel(
         w_scale = s1_ref[slot].astype(jnp.bfloat16)
         acc = jnp.zeros((m, 2 * ic), jnp.bfloat16)
         for k in range(0, h, _Q_BLOCK):
-            part = jnp.matmul(
-                xq_ref[:, k : k + _Q_BLOCK],
-                w1_ref[slot, k : k + _Q_BLOCK, :],
-                preferred_element_type=jnp.float32,
-            ).astype(jnp.bfloat16)
-            part *= jnp.concatenate([xs_ref[k // _Q_BLOCK]] * (2 * ic // lanes), axis=1)
-            part *= w_scale
-            acc += part
+            acc = gate_up_block(slot, k, w_scale, acc)
         return acc
 
-    def finish(step, slot, acc1):
+    def expert_mid(step, acc1):
+        """Item step's local expert e and its second-matmul input (f32)."""
         e = active(lax.div(step, nc)) if nc > 1 else active(step)
         # Each row's routing weight for expert e (global column e0 + e of the
         # routing table, 0 for rows that did not pick it).
@@ -764,20 +801,52 @@ def _kernel(
         # Mask, not multiply: a padded row with non-finite hidden would give
         # NaN * 0 = NaN. Rows this expert does not own contribute exactly 0.
         mid = jnp.where(coeff != 0, act.astype(jnp.float32) * coeff, 0.0)
+        return e, mid
+
+    def row_scale(mid):
+        """The second matmul's per-row scales and FP8 LHS."""
+        ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
+        mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(FP8)
+        return ms, mq
+
+    def down_chunk(slot, n, mq, ms):
+        """The second matmul's output columns [n, n + n_chunk), accumulated
+        into owner_ref in f32 (ms: the row scales, [m, 1] or broadcast)."""
+        acc2 = jnp.matmul(
+            mq,
+            w2_ref[slot, :, n : n + n_chunk],
+            preferred_element_type=jnp.float32,
+        )
+        owner_ref[:, n : n + n_chunk] += acc2 * s2_ref[slot, :, n : n + n_chunk] * ms
+
+    def finish(step, slot, acc1):
+        e, mid = expert_mid(step, acc1)
         if gather_down:
             down_gathered(slot, e, mid)
             return
-        ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
-        mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(FP8)
+        ms, mq = row_scale(mid)
         for n in range(0, h, n_chunk):
-            acc2 = jnp.matmul(
-                mq,
-                w2_ref[slot, :, n : n + n_chunk],
-                preferred_element_type=jnp.float32,
-            )
-            owner_ref[:, n : n + n_chunk] += (
-                acc2 * s2_ref[slot, :, n : n + n_chunk] * ms
-            )
+            down_chunk(slot, n, mq, ms)
+
+    def finish_and_gate_up(step, slot, acc1, slot_next):
+        """finish(step, slot, acc1) and gate_up(slot_next), their matmuls
+        interleaved in program order (mxu_order): gate_up block k, then the
+        second-matmul chunks over columns [k, k + _Q_BLOCK) of h. Every value
+        gets the ops it gets from the two calls, in the same order; the row
+        scales go to VMEM lane-broadcast and are read back for each chunk."""
+        assert _Q_BLOCK % n_chunk == 0 and n_chunk % lanes == 0
+        (ms_ref,) = mo_scr
+        _, mid = expert_mid(step, acc1)
+        ms, mq = row_scale(mid)
+        ms_ref[...] = jnp.broadcast_to(ms, ms_ref.shape)
+        w_scale = s1_ref[slot_next].astype(jnp.bfloat16)
+        acc = jnp.zeros((m, 2 * ic), jnp.bfloat16)
+        for k in range(0, h, _Q_BLOCK):
+            acc = gate_up_block(slot_next, k, w_scale, acc)
+            for n in range(k, k + _Q_BLOCK, n_chunk):
+                staged = jnp.concatenate([ms_ref[...]] * (n_chunk // lanes), axis=1)
+                down_chunk(slot, n, mq, staged)
+        return acc
 
     def down_gathered(slot, e, mid):
         """finish()'s second matmul and accumulation on the groups listed for
@@ -824,8 +893,11 @@ def _kernel(
         nxt = step + 1
         for copy in transfers(nxt):
             copy.wait()
-        acc1_next = gate_up(nxt % nb)
-        finish(step, step % nb, acc1)
+        if interleave:
+            acc1_next = finish_and_gate_up(step, step % nb, acc1, nxt % nb)
+        else:
+            acc1_next = gate_up(nxt % nb)
+            finish(step, step % nb, acc1)
         if refill:
             for copy in transfers(step + nb):
                 copy.start()
@@ -865,8 +937,11 @@ def _kernel(
             # Issued before this expert's elementwise chain so the MXU and VPU
             # overlap. On the last step it reads a stale slot; the result is
             # dropped.
-            acc1_next = gate_up(nxt % nb)
-            finish(step, step % nb, acc1)
+            if interleave:
+                acc1_next = finish_and_gate_up(step, step % nb, acc1, nxt % nb)
+            else:
+                acc1_next = gate_up(nxt % nb)
+                finish(step, step % nb, acc1)
 
             # This expert's slot is free once its second matmul has read it.
             @pl.when(step + nb < items)
@@ -907,6 +982,7 @@ def _kernel(
         "exchange_pieces",
         "half_n_chunk",
         "gather_down",
+        "mxu_order",
     ),
 )
 def moe_tp_decode(
@@ -934,6 +1010,7 @@ def moe_tp_decode(
     exchange_pieces: int = 0,
     half_n_chunk: bool = False,
     gather_down: bool = False,
+    mxu_order: bool = False,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP ranks.
 
@@ -976,6 +1053,10 @@ def moe_tp_decode(
         that hold a row routed to the expert only
         (TPU_MOE_TP_DECODE_GATHER_DOWN). Same output bits for finite weights
         and scales.
+      mxu_order: each ring step interleaves the next expert's gate_up blocks
+        with the current expert's second-matmul chunks in program order
+        (TPU_MOE_TP_DECODE_MXU_ORDER; module docstring). Same output bits;
+        no effect with gather_down.
 
     Returns:
       bf16(sum over ranks of each rank's shared + routed_scale * routed),
@@ -994,7 +1075,9 @@ def moe_tp_decode(
     info = pltpu.get_tpu_info()
     ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
     ic = _i_chunk(i)
-    plan = _vmem_plan(m, h, ic, num_experts, shared_inter, info, ar_spec, gather_down)
+    plan = _vmem_plan(
+        m, h, ic, num_experts, shared_inter, info, ar_spec, gather_down, mxu_order
+    )
     if plan is None:
         raise ValueError("moe_tp_decode does not fit VMEM; check can_use_moe_tp_decode")
     _, limit = plan
@@ -1052,6 +1135,7 @@ def moe_tp_decode(
             fast=fast,
             half_n_chunk=half_n_chunk,
             gather_down=gather_down,
+            mxu_order=mxu_order,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1089,6 +1173,11 @@ def moe_tp_decode(
                     if gather_down
                     else []
                 ),
+                *(
+                    [pltpu.VMEM((m, info.num_lanes), jnp.float32)]
+                    if mxu_order and not gather_down
+                    else []
+                ),
                 *all_reduce.scratch_shapes(ar_spec),
             ],
         ),
@@ -1108,6 +1197,7 @@ def moe_tp_decode(
             ar_spec.piece_rows,
             half_n_chunk,
             gather_down,
+            mxu_order,
         ),
     )(
         *metas,

@@ -115,6 +115,17 @@ FLAG_VARIANTS = {
     "B": dict(gather_down=True),
     "A+B": dict(half_n_chunk=True, gather_down=True),
 }
+# TPU_MOE_TP_DECODE_MXU_ORDER (M), alone and with half chunks: bitwise against
+# the base kernel on the same cases. Apart from FLAG_VARIANTS since it adds
+# VMEM (the staged row scales). At these shapes h / _Q_BLOCK = 2 gate_up
+# blocks pair with 2 (M) or 4 (M+A) second-matmul chunks per ring step; the
+# routes give both ring loops (more hit experts than _NUM_BUFFERS) and the
+# drain loop alone (n_valid 5, clustered: 4 experts).
+MXU_ORDER_VARIANTS = {
+    "M": dict(mxu_order=True),
+    "M+A": dict(mxu_order=True, half_n_chunk=True),
+}
+ALL_FLAG_VARIANTS = {**FLAG_VARIANTS, **MXU_ORDER_VARIANTS}
 # The same comparison on the incumbent schedule (fast=False).
 FLAG_SLOW_CASES = ((128, 128, "random"), (112, 17, "spread"))
 
@@ -193,6 +204,17 @@ def test_gather_down_names_the_kernel():
     )
 
 
+def test_mxu_order_names_the_kernel():
+    name = functools.partial(kernel.kernel_name, 256, h=6144, i=128, shared_inter=128)
+    assert name(m=64, n_ranks=16, mxu_order=True).endswith("-mo")
+    assert name(m=128, n_ranks=16, half_n_chunk=True, mxu_order=True).endswith(
+        "-hnc-mo"
+    )
+    # gather_down keeps its own second matmul, so mxu_order changes nothing.
+    gd = dict(m=128, n_ranks=16, gather_down=True)
+    assert name(**gd, mxu_order=True) == name(**gd)
+
+
 def test_gathered_second_matmul_rows_round_as_the_full_matmul():
     # The flag workers compare gather_down with the base kernel bit for bit
     # in interpret mode, where the matmuls run on this host's XLA. The MXU
@@ -266,6 +288,24 @@ def test_vmem_plan_admits_128_rows_with_each_flag(monkeypatch, variant):
     base_need, _ = plan(False)
     extra = 8 * c["h"] * 4 + 136 * c["i"] * 4 + 24 * 256 * 4
     assert need - base_need == (extra if gather_down else 0)
+    assert limit <= info.vmem_capacity_bytes * kernel_impl.VMEM_FRACTION
+
+
+def test_vmem_plan_admits_128_rows_with_mxu_order(monkeypatch):
+    # mxu_order adds its staged row scales, one [rows, 128] f32 plane, with or
+    # without half chunks; with gather_down it does nothing (no plane).
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    assert kernel.can_use_moe_tp_decode(
+        *_glm52_shapes(128), topk=8, n_ranks=N_RANKS, mxu_order=True
+    )
+    c, info = GLM52_TP16, _tpu7x()
+    spec = all_reduce.make_spec(N_RANKS, 128, c["h"])
+    plan = functools.partial(
+        kernel_impl._vmem_plan, 128, c["h"], c["i"], c["e"], c["fs"], info, spec
+    )
+    need, limit = plan(False, True)
+    assert need - plan(False, False)[0] == 128 * 128 * 4
+    assert plan(True, True) == plan(True, False)
     assert limit <= info.vmem_capacity_bytes * kernel_impl.VMEM_FRACTION
 
 
@@ -692,6 +732,26 @@ def test_flag_is_bitwise_against_the_base_kernel(
 @pytest.mark.parametrize("variant", list(FLAG_VARIANTS))
 @pytest.mark.parametrize("rows, n_valid, route", FLAG_SLOW_CASES)
 def test_flag_is_bitwise_on_the_incumbent_schedule(
+    flags_on_4_devices, rows, n_valid, route, variant
+):
+    got = flags_on_4_devices["slow"][f"{rows}:{n_valid}:{route}"][variant]
+    assert got["bitwise"] and not got["races_found"], got
+
+
+@pytest.mark.parametrize("variant", list(MXU_ORDER_VARIANTS))
+@pytest.mark.parametrize("route", FLAG_ROUTES)
+@pytest.mark.parametrize("rows, n_valid", FLAG_CASES)
+def test_mxu_order_is_bitwise_against_the_base_kernel(
+    flags_on_4_devices, rows, n_valid, route, variant
+):
+    case = flags_on_4_devices["cases"][f"{rows}:{n_valid}:{route}"]
+    got = case[variant]
+    assert got["bitwise"] and not got["races_found"], case
+
+
+@pytest.mark.parametrize("variant", list(MXU_ORDER_VARIANTS))
+@pytest.mark.parametrize("rows, n_valid, route", FLAG_SLOW_CASES)
+def test_mxu_order_is_bitwise_on_the_incumbent_schedule(
     flags_on_4_devices, rows, n_valid, route, variant
 ):
     got = flags_on_4_devices["slow"][f"{rows}:{n_valid}:{route}"][variant]
@@ -1459,7 +1519,7 @@ def _flag_route(route, x, gate, rows, c, seed=0):
 
 
 def _flags_worker(rows):
-    """FLAG_VARIANTS against the base kernel at one row count, on
+    """ALL_FLAG_VARIANTS against the base kernel at one row count, on
     FLAG_RANKS CPU devices: every (n_valid, route) of FLAG_CASES x
     FLAG_ROUTES on the fast schedule, FLAG_SLOW_CASES on the incumbent one,
     and the base kernel against the references."""
@@ -1505,7 +1565,7 @@ def _flags_worker(rows):
     runs = {
         fast: {
             "base": build(fast),
-            **{v: build(fast, **f) for v, f in FLAG_VARIANTS.items()},
+            **{v: build(fast, **f) for v, f in ALL_FLAG_VARIANTS.items()},
         }
         for fast in (True, False)
     }
@@ -1543,7 +1603,7 @@ def _flags_worker(rows):
                 races_found=races,
             )
         }
-        for variant in FLAG_VARIANTS:
+        for variant in ALL_FLAG_VARIANTS:
             got, got_races = _interpret(runs[fast][variant], *ops)
             case[variant] = dict(
                 bitwise=bool(np.array_equal(got.view(np.uint16), base.view(np.uint16))),

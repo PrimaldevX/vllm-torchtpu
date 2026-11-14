@@ -22,7 +22,8 @@ def _fake_cgroup_v2(root, current, limit="max", oom_kill=0, peak=None):
         _write(f"{root}/memory.peak", f"{peak}\n")
     _write(
         f"{root}/memory.stat",
-        f"anon {600 * _GIB}\nfile {80 * _GIB}\nkernel 123\nshmem {30 * _GIB}\n",
+        f"anon {600 * _GIB}\nfile {80 * _GIB}\nkernel 123\nshmem {30 * _GIB}\n"
+        f"file_mapped {20 * _GIB}\nunevictable {10 * _GIB}\n",
     )
     _write(
         f"{root}/memory.events",
@@ -70,6 +71,8 @@ def test_reads_cgroup_v2(tmp_path):
         file=80 * _GIB,
         shmem=30 * _GIB,
         oom_kills=2,
+        file_mapped=20 * _GIB,
+        unevictable=10 * _GIB,
     )
 
 
@@ -93,7 +96,8 @@ def test_reads_cgroup_v1(tmp_path):
     _write(
         f"{root}/memory/memory.stat",
         f"cache 1\nrss 2\nshmem 3\ntotal_cache {10 * _GIB}\n"
-        f"total_rss {70 * _GIB}\ntotal_shmem {5 * _GIB}\n",
+        f"total_rss {70 * _GIB}\ntotal_shmem {5 * _GIB}\n"
+        f"total_mapped_file {4 * _GIB}\ntotal_unevictable {2 * _GIB}\n",
     )
     _write(
         f"{root}/memory/memory.oom_control",
@@ -110,6 +114,8 @@ def test_reads_cgroup_v1(tmp_path):
         file=10 * _GIB,
         shmem=5 * _GIB,
         oom_kills=1,
+        file_mapped=4 * _GIB,
+        unevictable=2 * _GIB,
     )
 
 
@@ -188,6 +194,8 @@ def test_format_report():
         file=80 * _GIB,
         shmem=30 * _GIB,
         oom_kills=0,
+        file_mapped=12 * _GIB,
+        unevictable=8 * _GIB,
     )
     line = host_memory.format_report(
         memory,
@@ -195,7 +203,8 @@ def test_format_report():
     )
     assert line == (
         "Host memory: cgroup 810.0 GiB of 900.0 GiB (90.0%); peak 850.0 GiB; "
-        "anon 700.0, file 80.0, shmem 30.0 GiB; oom_kill 0; largest RSS: "
+        "anon 700.0, file 80.0, mapped 12.0, shmem 30.0, unevictable 8.0 GiB; "
+        "oom_kill 0; largest RSS: "
         "pid 18578 ray::RayWorkerP 98.0 GiB, pid 2608 VLLM::EngineCor 40.0 GiB"
     )
 

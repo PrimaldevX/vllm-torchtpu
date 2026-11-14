@@ -7,7 +7,8 @@ worker died. With TPU_HOST_MEMORY_LOG_S=N (N > 0), one worker per host logs
 the memory of its container every N seconds:
 
   * the memory cgroup's usage, limit and peak (cgroup v2, else v1), split into
-    anonymous, page cache and shared memory (/dev/shm is shared memory);
+    anonymous, page cache (and its mapped part), shared memory (/dev/shm is
+    shared memory) and unevictable (mlocked or pinned) pages;
   * the cgroup's OOM-kill count, as a warning when it grew since the last
     report;
   * the processes with the largest resident set, by pid, so a log line can be
@@ -53,6 +54,11 @@ class CgroupMemory:
     file: int | None
     shmem: int | None
     oom_kills: int | None
+    # Page cache that processes map, and memory the kernel cannot reclaim
+    # (mlocked or pinned pages): the page cache counts toward the limit, but
+    # only its unmapped, evictable part is free to reclaim before an OOM kill.
+    file_mapped: int | None = None
+    unevictable: int | None = None
 
 
 def _read_int(path: str) -> int | None:
@@ -100,6 +106,8 @@ def _read_v2(directory: str) -> CgroupMemory | None:
         file=stat.get("file"),
         shmem=stat.get("shmem"),
         oom_kills=events.get("oom_kill"),
+        file_mapped=stat.get("file_mapped"),
+        unevictable=stat.get("unevictable"),
     )
 
 
@@ -120,6 +128,8 @@ def _read_v1(directory: str) -> CgroupMemory | None:
         file=stat.get("total_cache", stat.get("cache")),
         shmem=stat.get("total_shmem", stat.get("shmem")),
         oom_kills=oom_control.get("oom_kill"),
+        file_mapped=stat.get("total_mapped_file", stat.get("mapped_file")),
+        unevictable=stat.get("total_unevictable", stat.get("unevictable")),
     )
 
 
@@ -221,7 +231,9 @@ def format_report(
             for kind, value in (
                 ("anon", memory.anon),
                 ("file", memory.file),
+                ("mapped", memory.file_mapped),
                 ("shmem", memory.shmem),
+                ("unevictable", memory.unevictable),
             )
             if value is not None
         ]

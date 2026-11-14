@@ -276,3 +276,9 @@ def test_maybe_start_is_off_at_zero_and_starts_once(monkeypatch):
     host_memory.maybe_start(30)
     host_memory.maybe_start(30)
     assert started == [("tpu-host-memory", True)]
+
+
+def test_logs_through_the_vllm_logger_tree():
+    # Only loggers under "vllm" get vLLM's handler; any other name loses its
+    # INFO lines to Python's last-resort handler (WARNING and up only).
+    assert host_memory.logger.name == "vllm.vllm_torchtpu.worker.host_memory"

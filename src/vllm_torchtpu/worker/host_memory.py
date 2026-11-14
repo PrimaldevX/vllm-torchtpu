@@ -29,8 +29,11 @@ import tempfile
 import threading
 from dataclasses import dataclass
 
-from vllm.logger import init_logger
+from vllm_torchtpu.logger import init_logger
 
+# vllm_torchtpu.logger names this logger "vllm.<module>", so it uses vLLM's
+# handler. A logger outside the "vllm" tree (vllm.logger.init_logger(__name__))
+# falls through to Python's last-resort handler, which drops INFO lines.
 logger = init_logger(__name__)
 
 _GIB = float(1 << 30)

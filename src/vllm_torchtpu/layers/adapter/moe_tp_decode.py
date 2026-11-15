@@ -183,6 +183,9 @@ class _OpStatics:
     # expert's gate_up blocks with the current expert's second-matmul chunks
     # in program order. Same bits; no effect with gather_down.
     mxu_order: bool = False
+    # Packed FP4 routed weights (MOE_REQUANTIZE_WEIGHT_DTYPE=fp4, gmm_v2 path)
+    # under TPU_PREFILL_SEQ_PARALLEL_EP: jnp.float4_e2m1fn, else None (FP8).
+    rhs_quant_dtype: Any = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -356,38 +359,50 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     shared = _shared_slice(runner)
     if isinstance(shared, str):
         return shared
-    hidden = layer.w13_weight.shape[1]
+    hidden = shared[0].shape[0]
     experts = layer.global_num_experts
     topk = int(cfg.experts_per_token)
     gather_down = bool(envs.TPU_MOE_TP_DECODE_GATHER_DOWN)
     mxu_order = bool(envs.TPU_MOE_TP_DECODE_MXU_ORDER)
-    weights = (
-        layer.e_score_correction_bias,
-        layer.w13_weight,
-        layer.w2_weight,
-        layer.w13_weight_scale_inv,
-        layer.w2_weight_scale_inv,
-        *shared,
-    )
-    rows = tuple(
-        m
-        for m in kernel.ROW_BUCKETS
-        if _kernel_row_ok(m)
-        and kernel.can_use_moe_tp_decode(
-            jax.ShapeDtypeStruct((m, hidden), jnp.bfloat16),
-            jax.ShapeDtypeStruct((m, experts), jnp.float32),
-            *(_sds(t) for t in weights),
-            topk=topk,
-            n_ranks=n_ranks,
-            gather_down=gather_down,
-            mxu_order=mxu_order,
+    rhs_quant_dtype = getattr(qm, "_rhs_quant_dtype", None)
+    if rhs_quant_dtype is not None:
+        if not (
+            par.use_ep
+            and envs.TPU_PREFILL_SEQ_PARALLEL_EP
+            and layer.w13_weight.dtype == torch.uint8
+        ):
+            return (
+                "packed FP4 routed weights need EP and TPU_PREFILL_SEQ_PARALLEL_EP=1"
+            )
+        rows = ()
+    else:
+        weights = (
+            layer.e_score_correction_bias,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+            *shared,
         )
-    )
-    if not rows:
-        return (
-            f"the kernel admits no token count (w13 {list(layer.w13_weight.shape)} "
-            f"{layer.w13_weight.dtype}, shared w13 {list(shared[0].shape)})"
+        rows = tuple(
+            m
+            for m in kernel.ROW_BUCKETS
+            if _kernel_row_ok(m)
+            and kernel.can_use_moe_tp_decode(
+                jax.ShapeDtypeStruct((m, hidden), jnp.bfloat16),
+                jax.ShapeDtypeStruct((m, experts), jnp.float32),
+                *(_sds(t) for t in weights),
+                topk=topk,
+                n_ranks=n_ranks,
+                gather_down=gather_down,
+                mxu_order=mxu_order,
+            )
         )
+        if not rows:
+            return (
+                f"the kernel admits no token count (w13 {list(layer.w13_weight.shape)} "
+                f"{layer.w13_weight.dtype}, shared w13 {list(shared[0].shape)})"
+            )
     statics = _OpStatics(
         topk=topk,
         routed_scale=float(runner.routed_scaling_factor),
@@ -410,6 +425,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         half_n_chunk=bool(envs.TPU_MOE_TP_DECODE_HALF_N_CHUNK),
         gather_down=gather_down,
         mxu_order=mxu_order,
+        rhs_quant_dtype=rhs_quant_dtype,
     )
     return _Admitted(
         shared=shared,
@@ -531,7 +547,7 @@ def _routed_partial(x, w, ids, w13, w2, s13, s2, sw13, ss13, sw2, ss2, st, e0=No
         use_ep=st.use_ep,
         use_sparse_core=st.use_sparse_core,
         onehot_moe_permute_threshold=st.onehot_threshold,
-        rhs_quant_dtype=None,
+        rhs_quant_dtype=st.rhs_quant_dtype,
         skip_padded_tokens=True,  # admission requires TPU_MOE_SKIP_PADDED_TOKENS
     )
     gate_up = xla_quantized_matmul(x, sw13, ss13)

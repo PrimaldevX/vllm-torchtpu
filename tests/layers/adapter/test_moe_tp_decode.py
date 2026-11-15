@@ -1221,3 +1221,26 @@ def test_a_wrong_peer_table_moves_the_wrong_rows(mesh16, monkeypatch):
     rc = moe_tp_decode.rotated_collectives
     got = run(rc.peer_table(_shuffled_places(1), "all_gather"))
     assert np.abs(got - want).max() > 0.1 * np.abs(want).max()
+
+
+def test_packed_fp4_ep_admitted_only_under_seq_parallel_ep(harness, monkeypatch):
+    import jax.numpy as jnp
+
+    model = harness.model(dict(use_ep=True))
+    runner = model.layers[0]
+    layer = runner.routed_experts
+    layer.w13_weight = torch.nn.Parameter(
+        torch.zeros((E, H // 2, 2 * INTER), dtype=torch.uint8), requires_grad=False
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.zeros((E, INTER // 2, H), dtype=torch.uint8), requires_grad=False
+    )
+    layer.quant_method._rhs_quant_dtype = jnp.float4_e2m1fn
+
+    monkeypatch.setattr(envs, "TPU_PREFILL_SEQ_PARALLEL_EP", False)
+    assert moe_tp_decode.arm(model) == 0
+
+    monkeypatch.setattr(envs, "TPU_PREFILL_SEQ_PARALLEL_EP", True)
+    assert moe_tp_decode.arm(model) == 1
+    assert harness.statics[-1].rhs_quant_dtype == jnp.float4_e2m1fn
+    assert harness.statics[-1].use_ep is True

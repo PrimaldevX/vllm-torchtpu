@@ -275,6 +275,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_SHARDED_LOAD_SYNC_EVERY",
     # A host memory log line every N seconds from a side thread.
     "TPU_HOST_MEMORY_LOG_S",
+    # A profiler window over serving steps; the programs are the same.
+    "TPU_AUTO_PROFILE_START_STEP",
+    "TPU_AUTO_PROFILE_NUM_STEPS",
+    "TPU_AUTO_PROFILE_DIR",
     "VLLM_TORCHTPU_IPC_KEY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",

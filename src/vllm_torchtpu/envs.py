@@ -165,6 +165,9 @@ if TYPE_CHECKING:
     TPU_WORKER_CPU_PIN: bool = True
     TPU_WORKER_CPU_PIN_SKIP: int = 2
     TPU_HOST_MEMORY_LOG_S: int = 0
+    TPU_AUTO_PROFILE_START_STEP: int = 0
+    TPU_AUTO_PROFILE_NUM_STEPS: int = 10
+    TPU_AUTO_PROFILE_DIR: str = ""
     TPU_AOT_SKIP_GUARD_CHECK: bool = True
     TPU_FOREACH_MUTATION_EPILOGUE: bool = True
     TPU_H2D_REUSE_STEADY: bool = True
@@ -1652,6 +1655,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # processes (worker/host_memory.py). A host that runs out of memory kills
     # a worker without an error line; these reports show it coming. 0 is off.
     "TPU_HOST_MEMORY_LOG_S": env_int("TPU_HOST_MEMORY_LOG_S", 0),
+    # Trace TPU_AUTO_PROFILE_NUM_STEPS non-empty steps starting at step
+    # TPU_AUTO_PROFILE_START_STEP of each worker, without a /start_profile
+    # call (worker/auto_profile.py); 0 is off. The trace goes to the server's
+    # profiler directory, else to TPU_AUTO_PROFILE_DIR ($VARS expanded).
+    "TPU_AUTO_PROFILE_START_STEP": env_int("TPU_AUTO_PROFILE_START_STEP", 0),
+    "TPU_AUTO_PROFILE_NUM_STEPS": env_int("TPU_AUTO_PROFILE_NUM_STEPS", 10),
+    "TPU_AUTO_PROFILE_DIR": lambda: os.getenv("TPU_AUTO_PROFILE_DIR", ""),
     # After warmup, skip the per-call Dynamo guard check of AOT-compiled model
     # forwards when vLLM compiled them without guards (dynamic_shapes_config
     # .evaluate_guards False). vLLM already does this for an AOT artifact

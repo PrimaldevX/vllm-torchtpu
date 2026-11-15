@@ -366,14 +366,8 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     mxu_order = bool(envs.TPU_MOE_TP_DECODE_MXU_ORDER)
     rhs_quant_dtype = getattr(qm, "_rhs_quant_dtype", None)
     if rhs_quant_dtype is not None:
-        if not (
-            par.use_ep
-            and envs.TPU_PREFILL_SEQ_PARALLEL_EP
-            and layer.w13_weight.dtype == torch.uint8
-        ):
-            return (
-                "packed FP4 routed weights need EP and TPU_PREFILL_SEQ_PARALLEL_EP=1"
-            )
+        if not (par.use_ep and layer.w13_weight.dtype == torch.uint8):
+            return "packed FP4 routed weights need EP uint8 weights"
         rows = ()
     else:
         weights = (
@@ -603,7 +597,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         n_valid = n - jnp.sum(is_pad.astype(jnp.int32))
         weights = (w13, w2, s13, s2, sw13, ss13, sw2, ss2)
         m = _kernel_rows(n, statics.pad_rows)
-        if m != n:
+        if statics.rhs_quant_dtype is None and m != n:
             # A decode bucket the kernel has no size for (4 and 8 from
             # TPU_TOKEN_BUCKET_EXTRA, below its smallest size; 48, between
             # sizes, with TPU_MOE_TP_DECODE_PAD_ROWS): run the kernel on `m`
@@ -642,15 +636,19 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     gather_down=statics.gather_down,
                     mxu_order=statics.mxu_order,
                 )[:n]
-        if _kernel_row_ok(n) and kernel.can_use_moe_tp_decode(
-            x,
-            scores,
-            bias,
-            *weights,
-            topk=statics.topk,
-            n_ranks=n_ranks,
-            gather_down=statics.gather_down,
-            mxu_order=statics.mxu_order,
+        if (
+            statics.rhs_quant_dtype is None
+            and _kernel_row_ok(n)
+            and kernel.can_use_moe_tp_decode(
+                x,
+                scores,
+                bias,
+                *weights,
+                topk=statics.topk,
+                n_ranks=n_ranks,
+                gather_down=statics.gather_down,
+                mxu_order=statics.mxu_order,
+            )
         ):
             return kernel.moe_tp_decode(
                 x,

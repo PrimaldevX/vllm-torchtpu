@@ -1836,3 +1836,40 @@ def test_rs_out_precision_chunked_merge_is_bitwise_the_unchunked_merge(
         # wire). Two ranks' terms round to the same bits on this data.
         f32 = _rs_merge_whole(outputs, lses, monkeypatch)
         assert not torch.equal(today.view(torch.int16), f32.view(torch.int16))
+
+
+def test_merge_chunked_small_max_tokens_preserves_large_bucket_chunks_and_bits(
+    monkeypatch,
+):
+    """TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS keeps the full chunk count above
+    its cap while still gathering lse once up to LSE_AG_MAX_TOKENS, bit-for-bit
+    equal to the unchunked merge."""
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED", 8)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_MIN_TOKENS", 1024)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_LSE_AG", True)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", 4096)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_SMALL", 2)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", 0)
+    assert cp_mla._merge_chunks(4096) == 2
+
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", 2048)
+    assert cp_mla._merge_chunks(1024) == 2
+    assert cp_mla._merge_chunks(2048) == 2
+    assert cp_mla._merge_chunks(4096) == 8
+    assert cp_mla._lse_gathered_once(4096) is True
+
+    outputs, lses = _hard_partials(np.random.default_rng(77), 4, tokens=64)
+    ref = _rs_merge_whole(outputs, lses, monkeypatch)
+    got = _rs_merge_whole(
+        outputs,
+        lses,
+        monkeypatch,
+        TPU_DCP_MERGE_CHUNKED=4,
+        TPU_DCP_MERGE_CHUNKED_MIN_TOKENS=16,
+        TPU_DCP_MERGE_CHUNKED_LSE_AG=True,
+        TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS=64,
+        TPU_DCP_MERGE_CHUNKED_SMALL=2,
+        TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS=32,
+    )
+    assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+

@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     TPU_DCP_ONLINE_LSE_COMBINE: str = ""
     TPU_SMALL_COLL_HBM_OPERAND: bool = True
     TPU_DCP_MERGE_CHUNKED_SMALL: int = 2
+    TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_MLA_MERGE_PIECES: int = 2
     TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS: int = 2048
     TPU_DCP_MLA_MERGE_PIECES_VSPACE: bool = False
@@ -350,6 +351,8 @@ if TYPE_CHECKING:
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_PREFILL_SEQ_PARALLEL_EP: bool = False
     TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER: bool = False
+    TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER: bool = False
+    TPU_PREFILL_SEQ_PARALLEL_EP_GATHER_FP8: bool = False
     TPU_MOE_PREFILL_GATHER_ONCE: bool = False
     TPU_MOE_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_MOE_PREFILL_COMBINE_SCATTER: bool = False
@@ -859,6 +862,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fewer times. Per-row arithmetic is unchanged (bit-identical). 0 = off;
     # values below 2 are ignored (an unsplit bucket lifts another input set).
     "TPU_DCP_MERGE_CHUNKED_SMALL": env_int("TPU_DCP_MERGE_CHUNKED_SMALL", 2),
+    "TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS": env_int(
+        "TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", 0
+    ),
     # NOT bitwise (needs the accuracy gate): the chunked merge
     # (TPU_DCP_MERGE_CHUNKED) sends its LSE-weighted partial in bf16 instead
     # of f32, halving the bytes of the SparseCore-bound reduce-scatter chain.
@@ -2574,6 +2580,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the rotated kernel on every 2x2x2 slice, with TPU_PREFILL_SEQ_PARALLEL_EP.
     "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER": env_bool(
         "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER"
+    ),
+    # TPU_PREFILL_SEQ_PARALLEL_EP on a 2x2x2 slice of 2-core chips: fuse the
+    # split EP MoE op's row and route all-gathers into one rotated all-gather
+    # per combine chunk (bitwise equal to XLA's gather_rows). With
+    # TPU_PREFILL_SEQ_PARALLEL_EP_GATHER_FP8, quantize each core's rows to
+    # block-512 FP8 with bf16 scales before the rotated all-gather.
+    "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER": env_bool(
+        "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER"
+    ),
+    "TPU_PREFILL_SEQ_PARALLEL_EP_GATHER_FP8": env_bool(
+        "TPU_PREFILL_SEQ_PARALLEL_EP_GATHER_FP8"
     ),
     # TPU_PREFILL_SEQ_PARALLEL: the split MoE op all-gathers each core's rows
     # once, in core order, instead of once per combine chunk: the routes, their

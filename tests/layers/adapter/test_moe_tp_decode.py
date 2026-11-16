@@ -1316,3 +1316,73 @@ def test_packed_fp4_ep_op_body_skips_fp8_kernel_at_small_and_bucket_rows(monkeyp
         (8, jnp.float4_e2m1fn),
         (64, jnp.float4_e2m1fn),
     ]
+
+
+def test_ep_rotated_gather_matches_gather_rows_on_16_devices():
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from vllm_torchtpu.kernels.experimental import rotated_collectives as rc
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
+        _as_words,
+        gather_rows,
+    )
+
+    devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
+    if len(devices) < 16:
+        pytest.skip("needs 16 CPU devices")
+    devices = devices[:16]
+    mesh = Mesh(np.asarray(devices), ("d",))
+    sharding = NamedSharding(mesh, P("d"))
+
+    rng = np.random.default_rng(17)
+    perm = rng.permutation(16)
+    places = [
+        (((int(c) >> 1) & 1, (int(c) >> 2) & 1, (int(c) >> 3) & 1), int(c) & 1)
+        for c in perm
+    ]
+    ag_table = rc.peer_table(places, "all_gather")
+    r, h = 256, 1024
+    x_np = rng.standard_normal((16, r, h)).astype(jnp.bfloat16)
+    ids_np = rng.integers(0, 256, (16, r, TOPK), dtype=np.int32)
+    w_np = np.abs(rng.standard_normal((16, r, TOPK))).astype(jnp.bfloat16)
+
+    for gather_fp8 in (False, True):
+
+        def per_core(rank, xb, idsb, wb, fp8=gather_fp8):
+            x = xb[0]
+            raw = jnp.concatenate([idsb[0].astype(jnp.int32), _as_words(wb[0])], 1)
+            gx, gr = moe_tp_decode._ep_rotated_gather(
+                x, raw, rank, ag_table, "d", 16, fp8
+            )
+            return gx[None], gr[None], gather_rows(x, "d")[None], gather_rows(raw, "d")[None]
+
+        args = [
+            jax.device_put(jnp.asarray(a), sharding)
+            for a in (np.arange(16, dtype=np.int32).reshape(16, 1), x_np, ids_np, w_np)
+        ]
+        fn = jax.jit(
+            jax.shard_map(
+                per_core,
+                mesh=mesh,
+                in_specs=(P("d"),) * 4,
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )
+        pltpu.reset_tpu_interpret_mode_state()
+        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
+            gx, gr, rx, rr = jax.tree.map(np.asarray, jax.block_until_ready(fn(*args)))
+        assert not interpret_pallas_call.races.races_found
+        assert np.array_equal(gr, rr)
+        if not gather_fp8:
+            assert np.array_equal(gx.view(np.uint16), rx.view(np.uint16))
+        else:
+            a, b = gx.astype(np.float32).reshape(-1), rx.astype(np.float32).reshape(-1)
+            cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+            assert cos > 0.999
+

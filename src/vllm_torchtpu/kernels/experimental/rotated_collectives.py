@@ -465,6 +465,9 @@ def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, nam
         for copy in local_out:
             copy.wait()
 
+    need = sum(
+        (T + 2 * r) * x.shape[1] * jnp.dtype(x.dtype).itemsize for x in xs
+    )
     kw = {"interpret": interpret} if interpret is not None else {}
     hidden = "_".join(str(x.shape[1]) for x in xs)
     return pl.pallas_call(
@@ -485,7 +488,8 @@ def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, nam
             pltpu.SemaphoreType.DMA,
         ],
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, vmem_limit_bytes=32 << 20
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=min(max(32 << 20, need + (8 << 20)), 64 << 20),
         ),
         name=name or f"rotated_all_gather_t{T}_h{hidden}",
         **kw,

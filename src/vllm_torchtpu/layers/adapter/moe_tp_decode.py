@@ -76,6 +76,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kern
     own_rows,
     rotated_scatter_rows,
     scatter_rows,
+    token_chunks,
 )
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
@@ -768,7 +769,81 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
     return body
 
 
-def _ep_split_body(statics: _OpStatics, n_ranks: int, axis: str, rs_table=None):
+def _ep_rotated_gather(
+    x, routes, rank, ag_table, axis: str, n_ranks: int, gather_fp8: bool
+):
+    """Gather `(x, routes)` across `axis` in token order using one rotated
+    all-gather per combine chunk when supported, else XLA's `gather_rows`.
+
+    When `gather_fp8` is False, both `x` and `routes` are gathered bit-for-bit
+    identically to `gather_rows`. When `gather_fp8` is True and `x.shape[1]` is
+    a multiple of `_PREFILL_Q_BLOCK` (512), each core quantizes its own rows of
+    `x` to block-512 FP8 with bf16 scales before the rotated all-gather, cutting
+    activation wire bytes in half and reconstructing bf16 `x` after the gather.
+    """
+    n = x.shape[0] * n_ranks
+    chunks = token_chunks(n)
+    chunk = x.shape[0] // chunks
+    min_cols = len(rotated_collectives.ROTATIONS) * rotated_collectives.LANES
+    r_u16 = lax.bitcast_convert_type(routes, jnp.uint16).reshape(x.shape[0], -1)
+    if (
+        gather_fp8
+        and x.shape[1] % _PREFILL_Q_BLOCK == 0
+        and x.dtype == jnp.bfloat16
+    ):
+        blocks = x.shape[1] // _PREFILL_Q_BLOCK
+        xb = x.reshape(x.shape[0], blocks, _PREFILL_Q_BLOCK)
+        amax = jnp.max(jnp.abs(xb), axis=2)
+        fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+        scale = (amax.astype(jnp.float32) / fp8_max).astype(jnp.bfloat16)
+        inv = jnp.where(
+            scale > 0, 1.0 / jnp.where(scale > 0, scale.astype(jnp.float32), 1.0), 0.0
+        )
+        x_q = (xb.astype(jnp.float32) * inv[:, :, None]).astype(
+            jnp.float8_e4m3fn
+        ).reshape(x.shape)
+        s_u16 = lax.bitcast_convert_type(scale, jnp.uint16)
+        meta = jnp.concatenate([r_u16, s_u16], axis=1)
+        pad = max(min_cols, -(-meta.shape[1] // rotated_collectives.LANES) * rotated_collectives.LANES) - meta.shape[1]
+        meta_pad = jnp.pad(meta, ((0, 0), (0, pad))) if pad else meta
+        if rotated_collectives.all_gather_supports(
+            chunk, x_q.shape[1], x_q.dtype
+        ) and rotated_collectives.all_gather_supports(
+            chunk, meta_pad.shape[1], meta_pad.dtype
+        ):
+            gq, gmeta = rotated_collectives.all_gather_many_chunks(
+                (x_q, meta_pad), rank, jnp.asarray(ag_table), axis=axis, chunk=chunk
+            )
+            gr_u16 = gmeta[:, : r_u16.shape[1]].reshape(n, routes.shape[1], 2)
+            gs_u16 = gmeta[:, r_u16.shape[1] : r_u16.shape[1] + blocks]
+            gscale = lax.bitcast_convert_type(gs_u16, jnp.bfloat16)
+            gx = (
+                gq.astype(jnp.bfloat16).reshape(n, blocks, _PREFILL_Q_BLOCK)
+                * gscale[:, :, None]
+            ).reshape(n, x.shape[1])
+            return gx, lax.bitcast_convert_type(gr_u16, jnp.int32)
+
+    pad = max(min_cols, -(-r_u16.shape[1] // rotated_collectives.LANES) * rotated_collectives.LANES) - r_u16.shape[1]
+    r_pad = jnp.pad(r_u16, ((0, 0), (0, pad))) if pad else r_u16
+    if rotated_collectives.all_gather_supports(
+        chunk, x.shape[1], x.dtype
+    ) and rotated_collectives.all_gather_supports(chunk, r_pad.shape[1], r_pad.dtype):
+        gx, gr_pad = rotated_collectives.all_gather_many_chunks(
+            (x, r_pad), rank, jnp.asarray(ag_table), axis=axis, chunk=chunk
+        )
+        gr_u16 = gr_pad[:, : r_u16.shape[1]].reshape(n, routes.shape[1], 2)
+        return gx, lax.bitcast_convert_type(gr_u16, jnp.int32)
+    return gather_rows(x, axis), gather_rows(routes, axis)
+
+
+def _ep_split_body(
+    statics: _OpStatics,
+    n_ranks: int,
+    axis: str,
+    rs_table=None,
+    ag_table=None,
+    gather_fp8: bool = False,
+):
     """The op's per-rank body for TPU_PREFILL_SEQ_PARALLEL_EP on an
     expert-parallel layer: x and scores hold this core's rows of the step
     (`own_rows`), and so does the output. Each core routes its own rows; the
@@ -778,9 +853,9 @@ def _ep_split_body(statics: _OpStatics, n_ranks: int, axis: str, rs_table=None):
     rows instead of all-reduced. Every row's routing and every sum's terms are
     the ones _op_body computes for it. `rs_table`
     (TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER): the rotated reduce-scatter's
-    peer table over the op's mesh, numpy int32; the reduce-scatter then runs as
-    one rotated kernel per combine chunk, the core's mesh index from `rank`,
-    and a shape the kernel does not take keeps XLA's."""
+    peer table over the op's mesh, numpy int32; `ag_table`
+    (TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER): the rotated all-gather's peer
+    table over the op's mesh, fusing the row and route gathers."""
 
     def body(
         x,
@@ -805,11 +880,16 @@ def _ep_split_body(statics: _OpStatics, n_ranks: int, axis: str, rs_table=None):
         is_pad = own_rows(pad_mask[:n], rank.reshape(()), n_ranks)
         w, ids = _route(x, scores, bias, is_pad, statics)
         topk = ids.shape[1]
-        routes = gather_rows(
-            jnp.concatenate([ids.astype(jnp.int32), _as_words(w)], 1), axis
-        )
+        raw_routes = jnp.concatenate([ids.astype(jnp.int32), _as_words(w)], 1)
+        if ag_table is not None:
+            gx, routes = _ep_rotated_gather(
+                x, raw_routes, rank.reshape(1), ag_table, axis, n_ranks, gather_fp8
+            )
+        else:
+            routes = gather_rows(raw_routes, axis)
+            gx = gather_rows(x, axis)
         partial = _routed_partial(
-            gather_rows(x, axis),
+            gx,
             _from_words(routes[:, topk:], w.dtype),
             routes[:, :topk],
             w13,
@@ -835,7 +915,16 @@ def _get_op(mesh, statics: _OpStatics, prequant: bool = False, split: bool = Fal
     `prequant`: the variant with two more per-rank operands, x_q [T, h/128,
     128] fp8 and x_scale [T] f32 (TPU_FUSED_ADD_RMSNORM_QUANT_MOE). `split`:
     the variant over this core's rows of the step (`_split_body`)."""
-    key = (mesh, statics, prequant, split)
+    ep_flags = (
+        (
+            bool(envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER),
+            bool(envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER),
+            bool(envs.TPU_PREFILL_SEQ_PARALLEL_EP_GATHER_FP8),
+        )
+        if split and statics.use_ep
+        else ()
+    )
+    key = (mesh, statics, prequant, split, ep_flags)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -848,10 +937,22 @@ def _get_op(mesh, statics: _OpStatics, prequant: bool = False, split: bool = Fal
         places = _EP_SCATTER_PLACES.get(mesh)
         rs_table = (
             None
-            if places is None
+            if places is None or not envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER
             else rotated_collectives.peer_table(places, "reduce_scatter")
         )
-        body = _ep_split_body(statics, int(mesh.size), axis, rs_table)
+        ag_table = (
+            None
+            if places is None or not envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER
+            else rotated_collectives.peer_table(places, "all_gather")
+        )
+        body = _ep_split_body(
+            statics,
+            int(mesh.size),
+            axis,
+            rs_table,
+            ag_table,
+            bool(envs.TPU_PREFILL_SEQ_PARALLEL_EP_GATHER_FP8),
+        )
     elif split:
         body = _split_body(statics, int(mesh.size), axis, _rotated_tables(mesh))
     else:
@@ -1311,7 +1412,7 @@ def arm_prequant_op(layer: Any) -> int | None:
     entry = next(((k, v) for k, v in _OPS.items() if v is op), None)
     if entry is None:
         return None
-    (mesh, statics, prequant, split), _ = entry
+    (mesh, statics, prequant, split, *_), _ = entry
     if prequant or split or statics.prefill_above is None:
         return None
     setattr(layer.quant_method, _OP_PREQUANT_ATTR, _get_op(mesh, statics, True))
@@ -1327,15 +1428,17 @@ def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] |
     stage-A prefill kernel (FUSED_MOE_PREFILL_KERNEL_V2). An expert-parallel
     layer arms under TPU_PREFILL_SEQ_PARALLEL_EP, above the kernel's largest
     token count, where its op runs the EP path; with
-    TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER the first such layer finds
-    its mesh's chip places (collective) for the rotated reduce-scatter, which
-    needs TPU_PREFILL_SEQ_PARALLEL_EP."""
-    if (
+    TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER or
+    TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER the first such layer finds its
+    mesh's chip places (collective) for the rotated collectives, which need
+    TPU_PREFILL_SEQ_PARALLEL_EP."""
+    want_rotated = bool(
         envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER
-        and not envs.TPU_PREFILL_SEQ_PARALLEL_EP
-    ):
+        or envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER
+    )
+    if want_rotated and not envs.TPU_PREFILL_SEQ_PARALLEL_EP:
         raise ValueError(
-            "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER needs "
+            "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER / _ROTATED_GATHER need "
             "TPU_PREFILL_SEQ_PARALLEL_EP=1"
         )
     op = getattr(layer.quant_method, _OP_ATTR, None)
@@ -1344,14 +1447,11 @@ def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] |
     entry = next(((k, v) for k, v in _OPS.items() if v is op), None)
     if entry is None:
         return None
-    (mesh, statics, _, _), _ = entry
+    (mesh, statics, _, _, *_), _ = entry
     if statics.use_ep:
         if not envs.TPU_PREFILL_SEQ_PARALLEL_EP:
             return None
-        if (
-            envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER
-            and mesh not in _EP_SCATTER_PLACES
-        ):
+        if want_rotated and mesh not in _EP_SCATTER_PLACES:
             _EP_SCATTER_PLACES[mesh] = _ep_scatter_places(mesh)
         setattr(layer.quant_method, _OP_SPLIT_ATTR, _get_op(mesh, statics, split=True))
         setattr(layer, TOKEN_SPLIT_MOE_ATTR, slot)

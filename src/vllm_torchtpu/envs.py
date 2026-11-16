@@ -359,6 +359,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_PREFILL_LATENT_NORMS_LOCAL: bool = False
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
+    TPU_PREFILL_FUSED_QB_ABSORB: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_MTP_EH_PROJ_TP: bool = False
@@ -2636,6 +2637,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scales instead of bf16, 1,026 instead of 2,048 bf16 columns. q_b_proj
     # then runs on the gathered quantization: bit for bit today's q.
     "TPU_PREFILL_LATENT_GATHER_FP8": env_bool("TPU_PREFILL_LATENT_GATHER_FP8"),
+    # With TPU_PREFILL_LATENT_GATHER_FP8 and TPU_MLA_ABSORB_Q_FROM_HEAD: fuse
+    # q_b_proj and absorb_q_head into one Pallas kernel on the gathered fp8 q
+    # latent so the intermediate bf16 q tensor stays in VMEM per 8-head group
+    # instead of round-tripping through HBM. Bit-identical.
+    "TPU_PREFILL_FUSED_QB_ABSORB": env_bool("TPU_PREFILL_FUSED_QB_ABSORB"),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
     # inside the rotated reduce-scatter kernel, each row block computed in the
     # order it is sent and sent while the next is computed, so the matmul

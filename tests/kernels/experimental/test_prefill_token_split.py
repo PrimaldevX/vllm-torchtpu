@@ -502,3 +502,122 @@ def test_rotated_scatter_rows_gives_each_core_the_rows_of_scatter_rows(
 
     np.testing.assert_array_equal(_bits(rotated), _bits(xla))
     assert chunks == ([2048] if h == 768 else [])
+
+
+@pytest.mark.parametrize("projections", [1, 2])
+@pytest.mark.parametrize("tokens", [304, 2048, 4096])
+def test_quantized_gather_absorb_fn_matches_gather_plus_absorb_bit_for_bit(
+    mesh, monkeypatch, projections, tokens
+):
+    """quantized_gather_absorb_fn on 16 cores in Pallas interpret mode (with
+    race detection) matches quantized_gather_fn + absorb_q_head bit for bit
+    across projections=1,2, 1 and 2 combine chunks (2048, 4096), and the
+    unaligned-chunk fallback (304)."""
+    from vllm_torchtpu.kernels.mla import absorb_q as aq
+    from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+
+    fused_calls = []
+    orig_fused = aq.fused_qb_absorb
+
+    def tracked_fused(*a, **kw):
+        fused_calls.append(a[0].shape[0])
+        return orig_fused(*a, **kw)
+
+    pallas_call = pl.pallas_call
+    races = tokens == 2048 and projections == 1
+    monkeypatch.setattr(
+        pl,
+        "pallas_call",
+        lambda *a, **kw: pallas_call(
+            *a, **kw, interpret=pltpu.InterpretParams(detect_races=races)
+        ),
+    )
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    monkeypatch.setattr(aq, "fused_qb_absorb", tracked_fused)
+
+    places = [
+        ((x, y, z), c) for x in (0, 1) for y in (0, 1) for z in (0, 1) for c in (0, 1)
+    ]
+    rows = tokens // RANKS
+    q_dim, rest_dim = 384, 384
+    heads, head_dim, nope, rank_dim = 16, 256, 192, 128
+    ks = jax.random.split(jax.random.key(tokens * 10 + projections), 8)
+    q = jax.random.normal(ks[0], (RANKS * rows, q_dim), dtype=jnp.bfloat16)
+    rest = jax.random.normal(ks[1], (RANKS * rows, rest_dim), dtype=jnp.bfloat16)
+    w_qb, s_qb = quantize_tensor(
+        jax.random.normal(ks[2], (q_dim, heads * head_dim)) * 0.05, F8, dim=0
+    )
+    s_qb = s_qb.reshape(-1)
+    w_uk = (jax.random.normal(ks[3], (heads, nope, rank_dim)) * 0.05).astype(
+        jnp.bfloat16
+    )
+    w_idx, s_idx = quantize_tensor(
+        jax.random.normal(ks[4], (q_dim, 256)) * 0.05, F8, dim=0
+    )
+    s_idx = s_idx.reshape(-1)
+
+    def rep(a):
+        return jnp.tile(a, (RANKS,) + (1,) * (a.ndim - 1))
+
+    rank = jnp.arange(RANKS, dtype=jnp.int32).reshape(RANKS, 1)
+    weight_args = (rep(w_qb), rep(s_qb)) + (
+        (rep(w_idx), rep(s_idx)) if projections == 2 else ()
+    )
+
+    ref_fn, _, _ = prefill_token_split.quantized_gather_fn(mesh, places, projections)
+    got_fn, _, _, _, _ = prefill_token_split.quantized_gather_absorb_fn(
+        mesh, places, projections
+    )
+
+    ref_outs = [np.asarray(o) for o in jax.jit(ref_fn)(q, rest, *weight_args, rank)]
+    got_outs = [
+        np.asarray(o) for o in jax.jit(got_fn)(q, rest, *weight_args, rep(w_uk), rank)
+    ]
+
+    assert len(got_outs) == projections + 2
+    assert fused_calls == ([tokens] if tokens >= 2048 else [])
+
+    for core in range(RANKS):
+        s = slice(core * tokens, (core + 1) * tokens)
+        want_nope, want_pe = aq.absorb_q_head(jnp.asarray(ref_outs[0][s]), w_uk)
+        np.testing.assert_array_equal(_bits(got_outs[0][s]), _bits(want_nope))
+        np.testing.assert_array_equal(_bits(got_outs[1][s]), _bits(want_pe))
+        if projections == 2:
+            np.testing.assert_array_equal(_bits(got_outs[2][s]), _bits(ref_outs[1][s]))
+        np.testing.assert_array_equal(_bits(got_outs[-1][s]), _bits(ref_outs[-1][s]))
+
+
+@pytest.mark.parametrize("projections", [1, 2])
+def test_quantized_gather_absorb_fn_lowers_without_partition_id(
+    mesh, tpu7x_info, projections
+):
+    places = [
+        ((x, y, z), c) for x in (0, 1) for y in (0, 1) for z in (0, 1) for c in (0, 1)
+    ]
+    fn, specs, out_specs, _, _ = prefill_token_split.quantized_gather_absorb_fn(
+        mesh, places, projections
+    )
+    tokens = 4096
+    rows = tokens // RANKS
+    weights = [S((RANKS * 1536, 64 * 256), F8), S((RANKS * 64 * 256,), jnp.float32)]
+    if projections == 2:
+        weights += [S((RANKS * 1536, 4096), F8), S((RANKS * 4096,), jnp.float32)]
+    args = (
+        S((RANKS * rows, 1536), jnp.bfloat16),
+        S((RANKS * rows, 640), jnp.bfloat16),
+        *weights,
+        S((RANKS * 64, 192, 512), jnp.bfloat16),
+        S((RANKS, 1), jnp.int32),
+    )
+    jitted = jax.jit(
+        fn,
+        in_shardings=tuple(NamedSharding(mesh, s) for s in specs),
+        out_shardings=tuple(NamedSharding(mesh, s) for s in out_specs),
+    )
+    text = jitted.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+    _assert_no_partition_id(text)
+    assert "fused_qb_absorb_t4096_h64" in text

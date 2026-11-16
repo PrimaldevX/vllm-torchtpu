@@ -199,3 +199,132 @@ def test_full_q_rejects_unaligned_head():
     w = jnp.zeros((4, 192, 512), jnp.float32)
     with pytest.raises(ValueError):
         absorb_q_full(q, w)
+
+
+def test_can_use_fused_qb_absorb_gates(monkeypatch):
+    from vllm_torchtpu.kernels.mla.absorb_q import can_use_fused_qb_absorb
+
+    f8 = jnp.float8_e4m3fn
+    q_q = jax.ShapeDtypeStruct((512, 1536), f8)
+    q_s = jax.ShapeDtypeStruct((512, 1), jnp.float32)
+    w_qb = jax.ShapeDtypeStruct((1536, 64 * 256), f8)
+    s_qb = jax.ShapeDtypeStruct((64 * 256,), jnp.float32)
+    w_uk = jax.ShapeDtypeStruct((64, 192, 512), jnp.bfloat16)
+
+    # Without TPU info on a CPU host, returns False cleanly instead of raising.
+    assert not can_use_fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk)
+
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    assert can_use_fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk)
+    # Non-128 token count rejected
+    assert not can_use_fused_qb_absorb(
+        jax.ShapeDtypeStruct((300, 1536), f8),
+        jax.ShapeDtypeStruct((300, 1), jnp.float32),
+        w_qb,
+        s_qb,
+        w_uk,
+    )
+    # Heads not a multiple of 8 rejected
+    assert not can_use_fused_qb_absorb(
+        q_q,
+        q_s,
+        jax.ShapeDtypeStruct((1536, 12 * 256), f8),
+        jax.ShapeDtypeStruct((12 * 256,), jnp.float32),
+        jax.ShapeDtypeStruct((12, 192, 512), jnp.bfloat16),
+    )
+    # Oversized VMEM block rejected
+    assert not can_use_fused_qb_absorb(
+        jax.ShapeDtypeStruct((512, 32768), f8),
+        q_s,
+        jax.ShapeDtypeStruct((32768, 64 * 512), f8),
+        jax.ShapeDtypeStruct((64 * 512,), jnp.float32),
+        jax.ShapeDtypeStruct((64, 384, 4096), jnp.bfloat16),
+    )
+
+
+@pytest.mark.parametrize(("tokens", "want_block_t"), [(384, 128), (512, 256)])
+def test_fused_qb_absorb_matches_prequant_and_head_bit_for_bit(
+    monkeypatch, tokens, want_block_t
+):
+    from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor,
+        xla_prequantized_matmul,
+    )
+
+    grids = []
+    pallas_call = pl.pallas_call
+
+    def interpreted(*args, **kwargs):
+        grids.append(kwargs["grid"])
+        return pallas_call(
+            *args,
+            **kwargs,
+            interpret=pltpu.InterpretParams(detect_races=True),
+        )
+
+    monkeypatch.setattr(pl, "pallas_call", interpreted)
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+
+    heads, k_dim, head_dim, nope, rank = 16, 256, 256, 192, 256
+    ks = jax.random.split(jax.random.key(tokens), 4)
+    q_c = jax.random.normal(ks[0], (tokens, k_dim), dtype=jnp.bfloat16)
+    q_q, q_s = quantize_tensor(q_c, jnp.float8_e4m3fn)
+    w_qb_f32 = jax.random.normal(ks[1], (k_dim, heads * head_dim)) * 0.05
+    w_qb, s_qb = quantize_tensor(w_qb_f32, jnp.float8_e4m3fn, dim=0)
+    s_qb = s_qb.reshape(-1)
+    w_uk = (jax.random.normal(ks[2], (heads, nope, rank)) * 0.05).astype(jnp.bfloat16)
+
+    got_nope, got_pe = fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk)
+    assert grids == [(heads // 8, tokens // want_block_t)]
+
+    q_proj = xla_prequantized_matmul(q_q, q_s, w_qb, s_qb, jnp.bfloat16)
+    want_nope, want_pe = absorb_q_head(q_proj, w_uk)
+    np.testing.assert_array_equal(
+        np.asarray(got_nope).view(np.uint16), np.asarray(want_nope).view(np.uint16)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got_pe).view(np.uint16), np.asarray(want_pe).view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize("tokens", [384, 512, 2048, 4096])
+def test_fused_qb_absorb_lowers_on_tpu7x(monkeypatch, tokens):
+    from jax._src.pallas.mosaic import tpu_info
+
+    from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
+
+    kind = jax.devices()[0].device_kind
+    if tpu_info.chip_version_from_device_kind(kind) is None:
+        monkeypatch.setitem(
+            tpu_info.registry,
+            kind,
+            lambda: tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1),
+        )
+    tpu_info.get_tpu_info.cache_clear()
+    try:
+        f8 = jnp.float8_e4m3fn
+        args = (
+            jax.ShapeDtypeStruct((tokens, 1536), f8),
+            jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
+            jax.ShapeDtypeStruct((1536, 64 * 256), f8),
+            jax.ShapeDtypeStruct((64 * 256,), jnp.float32),
+            jax.ShapeDtypeStruct((64, 192, 512), jnp.bfloat16),
+        )
+        mlir = (
+            jax.jit(fused_qb_absorb)
+            .trace(*args)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+        assert "tpu.custom_call" in mlir or "custom_call" in mlir
+    finally:
+        tpu_info.get_tpu_info.cache_clear()

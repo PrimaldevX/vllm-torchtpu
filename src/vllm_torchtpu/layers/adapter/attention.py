@@ -2957,6 +2957,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         if full_q:
             ql_nope, q_pe = _absorb_q_full(q_nope, w_uk_t_src.to(q_nope.dtype))
             ql_nope = ql_nope.to(input_dtype)
+        elif ql_nope_absorbed is not None:
+            ql_nope = ql_nope_absorbed.to(input_dtype)
         elif (
             envs.TPU_MLA_ABSORB_Q_FROM_HEAD
             and q_rope_table
@@ -2970,8 +2972,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             # head it reads, so XLA never relays out the whole q head.
             ql_nope, q_pe = _absorb_q_head(q_pe.flatten(1), w_uk_t_src.to(q_pe.dtype))
             ql_nope = ql_nope.to(input_dtype)
-        elif ql_nope_absorbed is not None:
-            ql_nope = ql_nope_absorbed.to(input_dtype)
         elif q_nope.device.type == "tpu" and w_uk_t_scale is None:
             ql_nope = _absorb_q(q_nope, w_uk_t_src.to(q_nope.dtype)).to(input_dtype)
         else:

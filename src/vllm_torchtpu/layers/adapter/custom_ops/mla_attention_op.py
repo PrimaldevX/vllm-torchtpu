@@ -2810,15 +2810,15 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
-    def _norm_and_gather_latents(self, qkv_lora, hidden_states, tokens, token_split):
+    def _norm_and_gather_latents(
+        self, qkv_lora, hidden_states, tokens, token_split, llama_4_scaling=None
+    ):
         """TPU_PREFILL_LATENT_NORMS_LOCAL: the q and kv latent RMSNorms on this
         core's rows, before the all-gather (they work on each row alone), then
         one all-gather of the normed q latent, the normed kv latent, k_pe and
         the indexer keys. Returns q_c, kv_c_normed, k_pe, the indexer's
-        keyword arguments and q: None, or with TPU_PREFILL_LATENT_GATHER_FP8
-        q_b_proj's output from the gathered fp8 q latent (q_c is then None; a
-        layer with its own indexer also gets the indexer's wq_b output from
-        it, as the `q_index` keyword)."""
+        keyword arguments, q, and ql_nope_absorbed (non-None only when
+        TPU_PREFILL_FUSED_QB_ABSORB runs fused q_b_proj + absorb_q_head)."""
         q_c, kv_c, k_pe = qkv_lora.split(
             [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
@@ -2827,19 +2827,55 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         count = getattr(self, "fp8_q_latent_projections", 0)
         if token_split.quantized_gather and count:
             projections = self._q_latent_projection_modules()
+            w_uk_t = (
+                _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+                if (
+                    getattr(token_split, "fused_qb_absorb", False)
+                    and envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+                    and self.dcp_q_replicate
+                    and getattr(self, "decode_prologue", False)
+                    and getattr(self, "_rope_neox_permuted", False)
+                    and llama_4_scaling is None
+                    and self.qk_head_dim % 128 == 0
+                    and vllm_compilation_backends.model_tag == "backbone"
+                    and tokens > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+                )
+                else None
+            )
             if count == 1:
+                if w_uk_t is not None:
+                    ql_nope, q_pe, kv_c_normed, k_pe = (
+                        token_split.gather_quantized_absorb_columns(
+                            tokens, projections, w_uk_t, *parts
+                        )
+                    )
+                    return None, kv_c_normed, k_pe, {}, q_pe, ql_nope
                 q, kv_c_normed, k_pe = token_split.gather_quantized_columns(
                     tokens, projections, *parts
                 )
-                return None, kv_c_normed, k_pe, {}, q
+                return None, kv_c_normed, k_pe, {}, q, None
             assert self.indexer is not None
             parts.append(
                 cast(VllmTPUIndexer, self.indexer).wk_weights_proj(hidden_states)[0]
             )
+            if w_uk_t is not None:
+                ql_nope, q_pe, q_index, kv_c_normed, k_pe, kw = (
+                    token_split.gather_quantized_absorb_columns(
+                        tokens, projections, w_uk_t, *parts
+                    )
+                )
+                return (
+                    None,
+                    kv_c_normed,
+                    k_pe,
+                    {"kw": kw, "q_index": q_index},
+                    q_pe,
+                    ql_nope,
+                )
             q, q_index, kv_c_normed, k_pe, kw = token_split.gather_quantized_columns(
                 tokens, projections, *parts
             )
-            return None, kv_c_normed, k_pe, {"kw": kw, "q_index": q_index}, q
+            return None, kv_c_normed, k_pe, {"kw": kw, "q_index": q_index}, q, None
         if self._reads_indexer_keys():
             assert self.indexer is not None
             parts.append(
@@ -2847,7 +2883,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             )
         gathered = token_split.gather_columns(tokens, *parts)
         index_kw = {"kw": gathered[3]} if len(gathered) > 3 else {}
-        return gathered[0], gathered[1], gathered[2], index_kw, None
+        return gathered[0], gathered[1], gathered[2], index_kw, None, None
 
     def _q_latent_projection_modules(self) -> tuple:
         """The projections that read the normed q latent: q_b_proj, and the
@@ -2981,8 +3017,19 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     and envs.TPU_PREFILL_LATENT_NORMS_LOCAL
                     and not self.gate_is_fused
                 ):
-                    q_c, kv_c_normed, k_pe, index_kw, q = self._norm_and_gather_latents(
-                        qkv_lora, hidden_states, positions.shape[0], token_split
+                    (
+                        q_c,
+                        kv_c_normed,
+                        k_pe,
+                        index_kw,
+                        q,
+                        ql_nope_absorbed,
+                    ) = self._norm_and_gather_latents(
+                        qkv_lora,
+                        hidden_states,
+                        positions.shape[0],
+                        token_split,
+                        llama_4_scaling=llama_4_scaling,
                     )
                     qkv_lora = None
                 elif token_split is not None and self._reads_indexer_keys():
@@ -3092,6 +3139,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and getattr(self, "_rope_neox_permuted", False)
             and llama_4_scaling is None
         )
+        fused_qb = ql_nope_absorbed is not None and q.dim() == 3
         # TPU_MLA_ABSORB_FULL_Q (with the prologue): q stays [T, H * 256] as
         # q_b wrote it. Viewing it [T, H, 256] is a relayout of all of q, which
         # XLA runs for whichever op reads that view; here none does: absorb_q
@@ -3100,7 +3148,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         # XLA's einsum. The backbone only: it is traced per bucket, so the
         # comparison is static; the MTP drafter has one graph for every bucket.
         absorb_full_q = (
-            envs.TPU_MLA_ABSORB_FULL_Q
+            not fused_qb
+            and envs.TPU_MLA_ABSORB_FULL_Q
             and fold_q_rope
             and self.qk_head_dim % 128 == 0
             and vllm_compilation_backends.model_tag == "backbone"
@@ -3110,6 +3159,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q = q.reshape(q.shape[0], -1)
             # Only dtype and token count are read from these (the sparse DCP
             # path takes q_dcp_replicated); no per-head view of q exists.
+            q_nope = q_pe = q
+        elif fused_qb:
+            # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the [T, H, 128]
+            # tail lanes and ql_nope_absorbed holds [T, H, kv_lora_rank].
             q_nope = q_pe = q
         else:
             q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
@@ -3127,7 +3180,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             # q_pe is roped in the attention kernel from the raw q head.
             k_pe_dtype = k_pe.dtype
             _, k_pe = rope_half_split(
-                self.rotary_emb, positions, k_pe if absorb_full_q else q_pe, k_pe
+                self.rotary_emb,
+                positions,
+                k_pe if (absorb_full_q or fused_qb) else q_pe,
+                k_pe,
             )
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
@@ -3176,7 +3232,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             elif self.is_sparse:
                 q_dcp_replicated = (q_nope, q_pe)
             q_proj_layer = cast(DCPGroupColumnParallelLinear, self._q_proj_layer())
-            if absorb_full_q:
+            if absorb_full_q or fused_qb:
                 pass  # this rank's shard is dead and never sliced
             elif q_dcp_replicated is not None and topk_indices is not None:
                 # The sparse DCP path reads only q_dcp_replicated, so this

@@ -445,6 +445,18 @@ def _quantize_and_format_single_moe_weight(
     if is_fp4 and block_size is None:
         block_size = 512
 
+    if (
+        is_fp4
+        and block_size is not None
+        and w.shape[-1] < block_size
+        and block_size % w.shape[-1] == 0
+        and w.shape[-1] % 128 == 0
+    ):
+        # Under MoE tensor parallelism (e.g. w2 with I = 2048 / 16 = 128 < 512),
+        # each TP rank holds a single lane-aligned sub-block of the contracting
+        # dimension; quantize over that rank's full contracting slice.
+        block_size = w.shape[-1]
+
     if block_size is not None and w.shape[-1] % block_size != 0:
         raise ValueError(
             f"Unsupported MoE quantization: {name} contracting "

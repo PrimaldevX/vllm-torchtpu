@@ -366,9 +366,11 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     gather_down = bool(envs.TPU_MOE_TP_DECODE_GATHER_DOWN)
     mxu_order = bool(envs.TPU_MOE_TP_DECODE_MXU_ORDER)
     rhs_quant_dtype = getattr(qm, "_rhs_quant_dtype", None)
-    if rhs_quant_dtype is not None:
-        if not (par.use_ep and layer.w13_weight.dtype == torch.uint8):
-            return "packed FP4 routed weights need EP uint8 weights"
+    if rhs_quant_dtype is not None and (
+        rhs_quant_dtype != jnp.float4_e2m1fn or layer.w13_weight.dtype != torch.uint8
+    ):
+        return "packed FP4 routed weights need uint8 float4_e2m1fn weights"
+    if rhs_quant_dtype is not None and par.use_ep:
         rows = ()
     else:
         weights = (
@@ -410,6 +412,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             envs.FUSED_MOE_DECODE_KERNEL_MAX_TOKENS
             if envs.FUSED_MOE_PREFILL_KERNEL
             and not par.use_ep
+            and rhs_quant_dtype is None
             and hidden % _PREFILL_Q_BLOCK == 0
             else None
         ),
@@ -598,7 +601,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         n_valid = n - jnp.sum(is_pad.astype(jnp.int32))
         weights = (w13, w2, s13, s2, sw13, ss13, sw2, ss2)
         m = _kernel_rows(n, statics.pad_rows)
-        if statics.rhs_quant_dtype is None and m != n:
+        allow_kernel = not (statics.use_ep and statics.rhs_quant_dtype is not None)
+        if allow_kernel and m != n:
             # A decode bucket the kernel has no size for (4 and 8 from
             # TPU_TOKEN_BUCKET_EXTRA, below its smallest size; 48, between
             # sizes, with TPU_MOE_TP_DECODE_PAD_ROWS): run the kernel on `m`
@@ -638,7 +642,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     mxu_order=statics.mxu_order,
                 )[:n]
         if (
-            statics.rhs_quant_dtype is None
+            allow_kernel
             and _kernel_row_ok(n)
             and kernel.can_use_moe_tp_decode(
                 x,

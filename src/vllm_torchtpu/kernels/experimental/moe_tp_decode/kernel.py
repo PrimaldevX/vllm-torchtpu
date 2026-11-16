@@ -195,7 +195,17 @@ def _group_slots(m):
 
 
 def _vmem_plan(
-    m, h, i, num_experts, shared_inter, info, spec, gather_down=False, mxu_order=False
+    m,
+    h,
+    i,
+    num_experts,
+    shared_inter,
+    info,
+    spec,
+    gather_down=False,
+    mxu_order=False,
+    packed_fp4=False,
+    s1_blocks=1,
 ):
     """(need_bytes, vmem_limit_bytes), or None if the limit would exceed
     VMEM_FRACTION of the capacity. Whole-array blocks (grid=()), tiles padded.
@@ -203,6 +213,8 @@ def _vmem_plan(
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
     f32, bf16 = jnp.float32, jnp.bfloat16
+    w_dtype = jnp.uint8 if packed_fp4 else FP8
+    pack = 2 if packed_fp4 else 1
     fixed = (
         2 * t((m, h), bf16)  # x in, out
         + t((m, e_pad), f32)  # scores
@@ -225,7 +237,12 @@ def _vmem_plan(
         )
     elif mxu_order:
         fixed += t((m, info.num_lanes), f32)  # the staged row scales
-    slot = t((h, 2 * i), FP8) + t((i, h), FP8) + t((1, 2 * i), f32) + t((1, h), f32)
+    slot = (
+        t((h // pack, 2 * i), w_dtype)
+        + t((i // pack, h), w_dtype)
+        + s1_blocks * t((1, 2 * i), f32)
+        + t((1, h), f32)
+    )
     need = fixed + _NUM_BUFFERS * slot + all_reduce.vmem_bytes(spec, info)
     limit = int(need * VMEM_HEADROOM)
     if limit > int(info.vmem_capacity_bytes * VMEM_FRACTION):
@@ -247,11 +264,14 @@ def kernel_name(
     half_n_chunk=False,
     gather_down=False,
     mxu_order=False,
+    packed_fp4=False,
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
         f"-nb_{_NUM_BUFFERS}-n_{n_ranks}"
     )
+    if packed_fp4:
+        name += "-fp4"
     if _split_meta():
         name += "-sm"
     if num_experts is not None and num_experts != experts:
@@ -304,8 +324,17 @@ def can_use_moe_tp_decode(
         return False
     if w13.ndim != 3 or w2.ndim != 3 or shared_w13.ndim != 2 or shared_w2.ndim != 2:
         return False
+    if s13.ndim != 4 or s2.ndim != 4:
+        return False
+    packed_fp4 = w13.dtype == jnp.uint8 and w2.dtype == jnp.uint8
+    if not packed_fp4 and (w13.dtype != FP8 or w2.dtype != FP8):
+        return False
+    if shared_w13.dtype != FP8 or shared_w2.dtype != FP8:
+        return False
+    pack = 2 if packed_fp4 else 1
     m, h = x.shape
-    experts, i, out = w2.shape
+    experts, i_packed, out = w2.shape
+    i = i_packed * pack
     num_experts, shared_inter = scores.shape[1], shared_w2.shape[0]
     if m not in ROW_BUCKETS or scores.shape != (m, num_experts):
         return False
@@ -317,9 +346,28 @@ def can_use_moe_tp_decode(
         return False
     if h % _N_CHUNK or h % _Q_BLOCK or shared_inter <= 0 or shared_inter % PAIR:
         return False
-    if out != h or w13.shape != (experts, h, 2 * i):
+    if out != h or w13.shape != (experts, h // pack, 2 * i):
         return False
-    if s13.shape != (experts, 1, 1, 2 * i) or s2.shape != (experts, 1, 1, h):
+    ic = _i_chunk(i)
+    if packed_fp4 and (
+        (_Q_BLOCK // pack) % info.get_sublane_tiling(jnp.uint8)
+        or (ic // pack) % info.get_sublane_tiling(jnp.uint8)
+    ):
+        return False
+    s1_blocks = s13.shape[1]
+    valid_s1_blocks = (1, h // _Q_BLOCK) if packed_fp4 else (1,)
+    if s1_blocks not in valid_s1_blocks or s13.shape != (experts, s1_blocks, 1, 2 * i):
+        return False
+    s2_blocks = s2.shape[1]
+    if packed_fp4:
+        if (
+            s2_blocks <= 0
+            or i % s2_blocks
+            or (i // s2_blocks) % ic
+            or s2.shape != (experts, s2_blocks, 1, h)
+        ):
+            return False
+    elif s2.shape != (experts, 1, 1, h):
         return False
     shared = (shared_w13.shape, shared_s13.shape, shared_w2.shape, shared_s2.shape)
     fs = shared_inter
@@ -327,15 +375,23 @@ def can_use_moe_tp_decode(
         return False
     if x.dtype != jnp.bfloat16 or scores.dtype != jnp.float32:
         return False
-    if any(w.dtype != FP8 for w in (w13, w2, shared_w13, shared_w2)):
-        return False
     if any(s.dtype != jnp.float32 for s in (bias, s13, s2, shared_s13, shared_s2)):
         return False
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
     spec = all_reduce.make_spec(n_ranks, m, h)
     plan = _vmem_plan(
-        m, h, _i_chunk(i), num_experts, shared_inter, info, spec, gather_down, mxu_order
+        m,
+        h,
+        ic,
+        num_experts,
+        shared_inter,
+        info,
+        spec,
+        gather_down,
+        mxu_order,
+        packed_fp4,
+        s1_blocks,
     )
     return plan is not None
 
@@ -584,14 +640,31 @@ def _kernel(
     )
     all_reduce.prologue(ar_spec)
     m, h = x_ref.shape
-    i = w2_hbm.shape[1]  # this rank's I
-    ic = w2_ref.shape[1]  # columns per ring item; i == ic * n_chunks
+    packed_fp4 = w1_hbm.dtype == jnp.uint8
+    pack = 2 if packed_fp4 else 1
+    i = w2_hbm.shape[1] * pack  # this rank's I
+    ic = w2_ref.shape[1] * pack  # columns per ring item; i == ic * n_chunks
+    s1_blocks = s1_hbm.shape[1]
+    s2_blocks = s2_hbm.shape[1]
+    chunks_per_s2_block = (i // s2_blocks) // ic
     nc = n_chunks
     nb = _NUM_BUFFERS
     n_valid = meta_ref[0]
     rank = meta_ref[1]
     # First global expert this rank holds (0 under plain TP).
     e0 = meta_ref[2]
+    from jax._src import config as _jax_config
+
+    interp_cfg = getattr(
+        _jax_config, "pallas_tpu_interpret_mode_context_manager", None
+    )
+    interpret = packed_fp4 and interp_cfg is not None and interp_cfg.value is not None
+    w1_f4_ref = (
+        w1_ref.bitcast(jnp.float4_e2m1fn) if packed_fp4 and not interpret else None
+    )
+    w2_f4_ref = (
+        w2_ref.bitcast(jnp.float4_e2m1fn) if packed_fp4 and not interpret else None
+    )
 
     # The shared slice does not depend on routing: load it first.
     shared_copies = (
@@ -660,12 +733,11 @@ def _kernel(
             return chunk_transfers(step)
         # Active expert `step`'s weights and scales into ring slot step % nb.
         e, slot = active(step), step % nb
+        s1_src = s1_hbm.at[e] if s1_blocks > 1 else s1_hbm.at[e, 0]
         return [
             pltpu.make_async_copy(w1_hbm.at[e], w1_ref.at[slot], ring_sem.at[slot, 0]),
             pltpu.make_async_copy(w2_hbm.at[e], w2_ref.at[slot], ring_sem.at[slot, 1]),
-            pltpu.make_async_copy(
-                s1_hbm.at[e, 0], s1_ref.at[slot], ring_sem.at[slot, 2]
-            ),
+            pltpu.make_async_copy(s1_src, s1_ref.at[slot], ring_sem.at[slot, 2]),
             pltpu.make_async_copy(
                 s2_hbm.at[e, 0], s2_ref.at[slot], ring_sem.at[slot, 3]
             ),
@@ -676,11 +748,33 @@ def _kernel(
         # w13's gate and up column chunks side by side, the matching w2 rows,
         # their scales, and the expert's w2 scale.
         e = active(lax.div(step, nc))
-        c0 = pl.multiple_of(lax.rem(step, nc) * ic, ic)
+        c_idx = lax.rem(step, nc)
+        c0 = pl.multiple_of(c_idx * ic, ic)
+        c0_w2 = pl.multiple_of(c_idx * (ic // pack), ic // pack)
+        b2 = 0 if s2_blocks == 1 else lax.div(c_idx, chunks_per_s2_block)
         slot = step % nb
         sem = ring_sem.at[slot]
         lo, hi = pl.ds(0, ic), pl.ds(ic, ic)
         gate, up = pl.ds(c0, ic), pl.ds(i + c0, ic)
+        gate_w2 = pl.ds(c0_w2, ic // pack)
+        if s1_blocks > 1:
+            s1_copies = [
+                pltpu.make_async_copy(
+                    s1_hbm.at[e, :, :, gate], s1_ref.at[slot, :, :, lo], sem.at[3]
+                ),
+                pltpu.make_async_copy(
+                    s1_hbm.at[e, :, :, up], s1_ref.at[slot, :, :, hi], sem.at[4]
+                ),
+            ]
+        else:
+            s1_copies = [
+                pltpu.make_async_copy(
+                    s1_hbm.at[e, 0, :, gate], s1_ref.at[slot, :, lo], sem.at[3]
+                ),
+                pltpu.make_async_copy(
+                    s1_hbm.at[e, 0, :, up], s1_ref.at[slot, :, hi], sem.at[4]
+                ),
+            ]
         return [
             pltpu.make_async_copy(
                 w1_hbm.at[e, :, gate], w1_ref.at[slot, :, lo], sem.at[0]
@@ -688,14 +782,9 @@ def _kernel(
             pltpu.make_async_copy(
                 w1_hbm.at[e, :, up], w1_ref.at[slot, :, hi], sem.at[1]
             ),
-            pltpu.make_async_copy(w2_hbm.at[e, gate], w2_ref.at[slot], sem.at[2]),
-            pltpu.make_async_copy(
-                s1_hbm.at[e, 0, :, gate], s1_ref.at[slot, :, lo], sem.at[3]
-            ),
-            pltpu.make_async_copy(
-                s1_hbm.at[e, 0, :, up], s1_ref.at[slot, :, hi], sem.at[4]
-            ),
-            pltpu.make_async_copy(s2_hbm.at[e, 0], s2_ref.at[slot], sem.at[5]),
+            pltpu.make_async_copy(w2_hbm.at[e, gate_w2], w2_ref.at[slot], sem.at[2]),
+            *s1_copies,
+            pltpu.make_async_copy(s2_hbm.at[e, b2], s2_ref.at[slot], sem.at[5]),
         ]
 
     def compact(e, count):
@@ -762,17 +851,42 @@ def _kernel(
     lanes = xs_ref.shape[-1]
     n_chunk = _n_chunk(m, half_n_chunk)
 
+    def w1_block(slot, k):
+        if not packed_fp4:
+            return w1_ref[slot, k : k + _Q_BLOCK, :]
+        if interpret:
+            u = w1_ref[slot, k // 2 : (k + _Q_BLOCK) // 2, :]
+            f4 = lax.bitcast_convert_type(u, jnp.float4_e2m1fn)
+            return jnp.swapaxes(f4, -1, -2).reshape(_Q_BLOCK, 2 * ic).astype(FP8)
+        assert w1_f4_ref is not None
+        return w1_f4_ref[slot, k : k + _Q_BLOCK, :].astype(FP8)
+
+    def w2_chunk(slot, n, width):
+        if not packed_fp4:
+            return w2_ref[slot, :, n : n + width]
+        if interpret:
+            u = w2_ref[slot, :, n : n + width]
+            f4 = lax.bitcast_convert_type(u, jnp.float4_e2m1fn)
+            return jnp.swapaxes(f4, -1, -2).reshape(ic, width).astype(FP8)
+        assert w2_f4_ref is not None
+        return w2_f4_ref[slot, :, n : n + width].astype(FP8)
+
     def gate_up_block(slot, k, w_scale, acc):
         """gate_up's block k: acc plus the bf16 partial product of x's
         columns [k, k + _Q_BLOCK) and the same rows of w1, times the x
         block's scales and then the weight scales."""
         part = jnp.matmul(
             xq_ref[:, k : k + _Q_BLOCK],
-            w1_ref[slot, k : k + _Q_BLOCK, :],
+            w1_block(slot, k),
             preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
         part *= jnp.concatenate([xs_ref[k // _Q_BLOCK]] * (2 * ic // lanes), axis=1)
-        part *= w_scale
+        ws = (
+            s1_ref[slot, k // _Q_BLOCK].astype(jnp.bfloat16)
+            if s1_blocks > 1
+            else w_scale
+        )
+        part *= ws
         acc += part
         return acc
 
@@ -780,7 +894,7 @@ def _kernel(
         # gmm_v2's quantized matmul: one partial product per _Q_BLOCK rows of
         # w1, rounded to bf16, times its x block's scales and then the weight
         # scales in bf16, summed in bf16 (moe_dense_expert's pattern).
-        w_scale = s1_ref[slot].astype(jnp.bfloat16)
+        w_scale = None if s1_blocks > 1 else s1_ref[slot].astype(jnp.bfloat16)
         acc = jnp.zeros((m, 2 * ic), jnp.bfloat16)
         for k in range(0, h, _Q_BLOCK):
             acc = gate_up_block(slot, k, w_scale, acc)
@@ -814,7 +928,7 @@ def _kernel(
         into owner_ref in f32 (ms: the row scales, [m, 1] or broadcast)."""
         acc2 = jnp.matmul(
             mq,
-            w2_ref[slot, :, n : n + n_chunk],
+            w2_chunk(slot, n, n_chunk),
             preferred_element_type=jnp.float32,
         )
         owner_ref[:, n : n + n_chunk] += acc2 * s2_ref[slot, :, n : n + n_chunk] * ms
@@ -839,7 +953,7 @@ def _kernel(
         _, mid = expert_mid(step, acc1)
         ms, mq = row_scale(mid)
         ms_ref[...] = jnp.broadcast_to(ms, ms_ref.shape)
-        w_scale = s1_ref[slot_next].astype(jnp.bfloat16)
+        w_scale = None if s1_blocks > 1 else s1_ref[slot_next].astype(jnp.bfloat16)
         acc = jnp.zeros((m, 2 * ic), jnp.bfloat16)
         for k in range(0, h, _Q_BLOCK):
             acc = gate_up_block(slot_next, k, w_scale, acc)
@@ -868,7 +982,7 @@ def _kernel(
             for n in range(0, h, gn):
                 acc2 = jnp.matmul(
                     mq,
-                    w2_ref[slot, :, n : n + gn],
+                    w2_chunk(slot, n, gn),
                     preferred_element_type=jnp.float32,
                 )
                 for j, r in enumerate(rows):
@@ -1069,14 +1183,29 @@ def moe_tp_decode(
     if not exact_in_bf16(routed_scale):
         raise ValueError(f"routed_scale {routed_scale!r} is not exact in bf16")
     m, h = x.shape
-    experts, i, _ = w2.shape
+    packed_fp4 = w13.dtype == jnp.uint8
+    pack = 2 if packed_fp4 else 1
+    w_dtype = jnp.uint8 if packed_fp4 else FP8
+    experts, i_packed, _ = w2.shape
+    i = i_packed * pack
+    s1_blocks = s13.shape[1]
     num_experts = scores.shape[1]
     shared_inter = shared_w2.shape[0]
     info = pltpu.get_tpu_info()
     ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
     ic = _i_chunk(i)
     plan = _vmem_plan(
-        m, h, ic, num_experts, shared_inter, info, ar_spec, gather_down, mxu_order
+        m,
+        h,
+        ic,
+        num_experts,
+        shared_inter,
+        info,
+        ar_spec,
+        gather_down,
+        mxu_order,
+        packed_fp4,
+        s1_blocks,
     )
     if plan is None:
         raise ValueError("moe_tp_decode does not fit VMEM; check can_use_moe_tp_decode")
@@ -1124,6 +1253,9 @@ def moe_tp_decode(
         weights = tuple(
             pltpu.with_memory_space_constraint(w, pltpu.HBM) for w in weights
         )
+    s1_scr_shape = (
+        (nb, s1_blocks, 1, 2 * ic) if s1_blocks > 1 else (nb, 1, 2 * ic)
+    )
     return pl.pallas_call(
         functools.partial(
             _split_entry if split else _kernel,
@@ -1143,9 +1275,9 @@ def moe_tp_decode(
             in_specs=[vmem, vmem, vmem, *[hbm] * 8],
             out_specs=vmem,
             scratch_shapes=[
-                pltpu.VMEM((nb, h, 2 * ic), FP8),
-                pltpu.VMEM((nb, ic, h), FP8),
-                pltpu.VMEM((nb, 1, 2 * ic), jnp.float32),
+                pltpu.VMEM((nb, h // pack, 2 * ic), w_dtype),
+                pltpu.VMEM((nb, ic // pack, h), w_dtype),
+                pltpu.VMEM(s1_scr_shape, jnp.float32),
                 pltpu.VMEM((nb, 1, h), jnp.float32),
                 pltpu.VMEM((h, 2 * shared_inter), FP8),
                 pltpu.VMEM((1, 2 * shared_inter), jnp.float32),
@@ -1198,6 +1330,7 @@ def moe_tp_decode(
             half_n_chunk,
             gather_down,
             mxu_order,
+            packed_fp4,
         ),
     )(
         *metas,

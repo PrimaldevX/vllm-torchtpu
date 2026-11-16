@@ -1238,7 +1238,7 @@ def test_packed_fp4_ep_admitted_under_ep_only(harness, monkeypatch):
 
     model = harness.model(dict(use_ep=True))
     runner = model.layers[0]
-    shared = runner._shared_experts
+    shared = runner.shared_experts._layer
     layer = runner.routed_experts
     layer.w13_weight = torch.nn.Parameter(
         torch.zeros((E, H // 2, 2 * INTER), dtype=torch.uint8), requires_grad=False
@@ -1254,7 +1254,7 @@ def test_packed_fp4_ep_admitted_under_ep_only(harness, monkeypatch):
     assert harness.statics[-1].use_ep is True
 
     x = torch.randn(8, H, dtype=torch.bfloat16)
-    out = runner(x)
+    out = runner(hidden_states=x, router_logits=x)
     assert out.shape == (8, H)
     assert len(harness.op_calls) == 1
     assert harness.all_reduces == 0
@@ -1276,6 +1276,14 @@ def test_packed_fp4_ep_op_body_skips_fp8_kernel_at_small_and_bucket_rows(monkeyp
     monkeypatch.setattr(moe_tp_decode.kernel, "can_use_moe_tp_decode", fail_kernel)
     monkeypatch.setattr(moe_tp_decode.kernel, "moe_tp_decode", fail_kernel)
     monkeypatch.setattr(moe_tp_decode, "fused_moe_func", fake_fused_moe)
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "_route",
+        lambda x, scores, bias, is_pad, st: (
+            jnp.ones((x.shape[0], st.topk), x.dtype),
+            jnp.zeros((x.shape[0], st.topk), jnp.int32),
+        ),
+    )
     monkeypatch.setattr(
         moe_tp_decode,
         "xla_quantized_matmul",
@@ -1316,6 +1324,87 @@ def test_packed_fp4_ep_op_body_skips_fp8_kernel_at_small_and_bucket_rows(monkeyp
         (8, jnp.float4_e2m1fn),
         (64, jnp.float4_e2m1fn),
     ]
+
+
+def test_packed_fp4_tp_arms_and_dispatches_to_fused_kernel(harness, monkeypatch):
+    import jax.numpy as jnp
+
+    monkeypatch.setattr(envs, "FUSED_MOE_PREFILL_KERNEL", True)
+    tp_model = harness.model(dict(use_ep=False))
+    runner = tp_model.layers[0]
+    layer = runner.routed_experts
+    layer.w13_weight = torch.nn.Parameter(
+        torch.zeros((E, H // 2, 2 * INTER), dtype=torch.uint8), requires_grad=False
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.zeros((E, INTER // 2, H), dtype=torch.uint8), requires_grad=False
+    )
+    layer.w13_weight_scale_inv = torch.nn.Parameter(
+        torch.ones((E, H // 512, 1, 2 * INTER), dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale_inv = torch.nn.Parameter(
+        torch.ones((E, 1, 1, H), dtype=torch.float32), requires_grad=False
+    )
+    layer.quant_method._rhs_quant_dtype = jnp.float4_e2m1fn
+
+    assert moe_tp_decode.arm(tp_model) == 1
+    st = harness.statics[-1]
+    assert st.use_ep is False
+    assert st.rhs_quant_dtype == jnp.float4_e2m1fn
+    assert st.prefill_above is None
+    assert harness.selftest_calls == 1
+
+    kernel_calls = []
+    fallback_calls = []
+
+    def fake_kernel(x, *args, **kwargs):
+        kernel_calls.append(x.shape[0])
+        return jnp.zeros_like(x)
+
+    def fake_fused_moe(x, *args, rhs_quant_dtype=None, **kwargs):
+        fallback_calls.append((x.shape[0], rhs_quant_dtype))
+        return jnp.ones_like(x)
+
+    monkeypatch.setattr(moe_tp_decode.kernel, "moe_tp_decode", fake_kernel)
+    monkeypatch.setattr(moe_tp_decode, "fused_moe_func", fake_fused_moe)
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "_route",
+        lambda x, scores, bias, is_pad, s: (
+            jnp.ones((x.shape[0], s.topk), x.dtype),
+            jnp.zeros((x.shape[0], s.topk), jnp.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "xla_quantized_matmul",
+        lambda a, b, s: jnp.zeros((a.shape[0], b.shape[1]), dtype=a.dtype),
+    )
+    monkeypatch.setattr(moe_tp_decode.lax, "psum", lambda v, _axis: v)
+
+    body = moe_tp_decode._op_body(st, 16, "tp")
+    for n in (4, 16, 64, 256):
+        out = body(
+            jnp.ones((n, H), jnp.bfloat16),
+            jnp.ones((n, E), jnp.float32) * 0.5,
+            jnp.zeros((E,), jnp.float32),
+            jnp.zeros((256,), jnp.bool_),
+            jnp.zeros((E, H // 2, 2 * INTER), jnp.uint8),
+            jnp.zeros((E, INTER // 2, H), jnp.uint8),
+            jnp.ones((E, H // 512, 1, 2 * INTER), jnp.float32),
+            jnp.ones((E, 1, 1, H), jnp.float32),
+            jnp.zeros((H, 2 * FS), jnp.float8_e4m3fn),
+            jnp.ones((2 * FS,), jnp.float32),
+            jnp.zeros((FS, H), jnp.float8_e4m3fn),
+            jnp.ones((H,), jnp.float32),
+            jnp.zeros((1, 1), jnp.int32),
+            jnp.zeros((1, 1), jnp.int32),
+        )
+        assert out.shape == (n, H)
+    assert kernel_calls == [16, 16, 64]
+    assert fallback_calls == [(256, jnp.float4_e2m1fn)]
+
 
 
 def test_ep_rotated_gather_matches_gather_rows_on_16_devices():

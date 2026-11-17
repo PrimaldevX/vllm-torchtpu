@@ -592,8 +592,10 @@ def _release_param_storage(param: torch.nn.Parameter | None) -> None:
     an empty CPU stub drops the old FP8/BF16 device buffer as soon as its chunked
     requantization completes.
     """
-    if param is not None and param.data.numel() > 0:
-        param.data = torch.empty(0, dtype=param.data.dtype, device="cpu")
+    if param is not None and param.data.numel() > 1:
+        param.data = torch.empty(
+            (1,), dtype=param.data.dtype, device=param.data.device
+        )
 
 
 def _process_fp8_moe_weights(

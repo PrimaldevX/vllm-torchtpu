@@ -562,7 +562,7 @@ def test_early_requant_releases_params_dict_pinned_fp8_storage(monkeypatch):
         # wrapper held in params_dict for layer idx must have 0-element .data!
         for name, old_p in params_dict.items():
             if name.startswith(f"{idx}."):
-                assert old_p.data.numel() == 0, f"{name} still pinned: {old_p.shape}"
+                assert old_p.data.numel() <= 1, f"{name} still pinned: {old_p.shape}"
         assert layer.w13_weight.dtype == torch.uint8
         assert layer.w13_weight.numel() > 0
 
@@ -610,3 +610,19 @@ def test_multichunk_fp4_requant_matches_single_chunk_bit_for_bit(monkeypatch):
         "w2_weight_scale_inv",
     ):
         assert torch.equal(getattr(multi, attr).data, getattr(single, attr).data)
+
+
+def test_release_param_storage_preserves_non_cpu_dispatch_key(monkeypatch):
+    """variable.set_data rejects changing Tensor dispatch keys (e.g. TPU/Meta -> CPU);
+    verify _release_param_storage keeps the parameter's device and dtype."""
+    _install_cpu_torch_tpu_stub(monkeypatch)
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import _release_param_storage
+
+    p = torch.nn.Parameter(
+        torch.empty((32, 256, 512), dtype=torch.float8_e4m3fn, device="meta"),
+        requires_grad=False,
+    )
+    _release_param_storage(p)
+    assert p.device.type == "meta"
+    assert p.dtype == torch.float8_e4m3fn
+    assert p.numel() == 1

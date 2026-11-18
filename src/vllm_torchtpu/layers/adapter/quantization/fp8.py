@@ -150,8 +150,36 @@ def _is_mtp_moe_layer(prefix: str) -> bool:
     return prefix.startswith("mtp.") or ".mtp." in prefix
 
 
-def _concat_fp4_experts(chunks: list[torch.Tensor]) -> torch.Tensor:
+def _build_concat_fp4_fn(arity: int):
+    import inspect
+
+    import jax
     import jax.numpy as jnp
+
+    def _concat_fn(*xs):
+        return jnp.concatenate(xs, axis=0)
+
+    _concat_fn.__name__ = f"_fp4_concat_experts_{arity}"
+    _concat_fn.__qualname__ = f"_fp4_concat_experts_{arity}"
+    _concat_fn.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[
+            inspect.Parameter(
+                f"x{i}",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=jax.Array,
+            )
+            for i in range(arity)
+        ],
+        return_annotation=jax.Array,
+    )
+    _concat_fn.__annotations__ = {
+        **{f"x{i}": jax.Array for i in range(arity)},
+        "return": jax.Array,
+    }
+    return _concat_fn
+
+
+def _concat_fp4_experts(chunks: list[torch.Tensor]) -> torch.Tensor:
     from torch_tpu._internal import pallas
 
     arity = len(chunks)
@@ -159,7 +187,7 @@ def _concat_fp4_experts(chunks: list[torch.Tensor]) -> torch.Tensor:
     if op is None:
         op = pallas.jax_op(
             f"pallas::fp4_concat_experts_{arity}",
-            lambda *xs: jnp.concatenate(xs, axis=0),
+            _build_concat_fp4_fn(arity),
         )
         _concat_fp4_ops[arity] = op
     return op(*chunks)  # type: ignore[misc]
@@ -469,6 +497,7 @@ def _quantize_and_format_single_moe_weight(
         pack_for_gmm = not (
             (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
             or envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
+            or envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
         )
         w_kmajor = fresh_buffer(w.transpose(1, 2).contiguous())
         del w
@@ -528,6 +557,7 @@ def _requantize_expert_chunks(
     unpacked_fp4_target = is_fp4_target and (
         (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
         or envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
+        or envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
     )
     chunk_budget = (2 << 30) if unpacked_fp4_target else _REQUANT_CHUNK_BYTES
     per_chunk = max(1, chunk_budget // per_expert)

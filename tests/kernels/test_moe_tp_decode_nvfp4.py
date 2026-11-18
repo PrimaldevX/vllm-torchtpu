@@ -4774,3 +4774,39 @@ def test_ep4xtp2_adaptive_nb_ag_pairs_and_fp8_requant_bridge(monkeypatch):
     assert captured[0][6] is lyr.w13_weight_scale_inv
     assert captured[0][7] is lyr.w2_weight_scale_inv
 
+
+
+def test_concat_fp4_fn_has_jax_array_type_annotations():
+    import ast
+    import inspect
+    import pathlib
+
+    import jax
+    import jax.numpy as jnp
+
+    fp8_path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "src/vllm_torchtpu/layers/adapter/quantization/fp8.py"
+    )
+    src = fp8_path.read_text()
+    assert "envs.FUSED_MOE_PREFILL_NVFP4_KERNEL" in src
+    assert "USE_FUSED_MOE_PREFILL_NVFP4_KERNEL" not in src
+
+    tree = ast.parse(src)
+    fn_nodes = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_build_concat_fp4_fn"
+    ]
+    assert len(fn_nodes) == 1
+    ns: dict = {}
+    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), str(fp8_path), "exec"), ns)
+    fn2 = ns["_build_concat_fp4_fn"](2)
+    sig = inspect.signature(fn2)
+    assert list(sig.parameters.keys()) == ["x0", "x1"]
+    for param in sig.parameters.values():
+        assert param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert param.annotation is jax.Array
+    assert sig.return_annotation is jax.Array
+    out = fn2(jnp.ones((2, 4), dtype=jnp.int8), jnp.zeros((3, 4), dtype=jnp.int8))
+    assert out.shape == (5, 4)

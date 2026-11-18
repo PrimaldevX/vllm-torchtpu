@@ -467,7 +467,8 @@ def _quantize_and_format_single_moe_weight(
     if is_fp4:
         assert block_size is not None
         pack_for_gmm = not (
-            envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8
+            (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
+            or envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
         )
         w_kmajor = fresh_buffer(w.transpose(1, 2).contiguous())
         del w
@@ -524,10 +525,9 @@ def _requantize_expert_chunks(
         hasattr(torch, "float4_e2m1fn_x2")
         and format_kwargs.get("quant_dtype") == torch.float4_e2m1fn_x2
     )
-    unpacked_fp4_target = (
-        is_fp4_target
-        and envs.USE_MOE_FUSED_EP_KERNEL
-        and envs.MOE_FUSED_EP_ENABLE_W4A8
+    unpacked_fp4_target = is_fp4_target and (
+        (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
+        or envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
     )
     chunk_budget = (2 << 30) if unpacked_fp4_target else _REQUANT_CHUNK_BYTES
     per_chunk = max(1, chunk_budget // per_expert)
@@ -1366,6 +1366,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
+        if envs.USE_MOE_TP_DECODE_NVFP4_KERNEL:
+            from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+                moe_tp_decode_nvfp4_forward,
+                moe_tp_decode_nvfp4_supported,
+            )
+
+            if moe_tp_decode_nvfp4_supported(self):
+                return moe_tp_decode_nvfp4_forward(self, layer, x, router_logits)
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE

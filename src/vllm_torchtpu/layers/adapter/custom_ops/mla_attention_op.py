@@ -3647,6 +3647,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
         # the projection already returned the whole DCP group's heads.
+        q_flat = q
         q_rope_table = None
         fold_q_rope = (
             getattr(self, "decode_prologue", False)
@@ -3741,8 +3742,21 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         if self.dcp_q_replicate:
             if q_rope_table is not None:
                 # The raw q head view (q_pe un-roped) + the rope table; under
-                # TPU_MLA_ABSORB_FULL_Q, q [T, H * 256] twice (2-D marks it).
-                q_dcp_replicated = (q_nope, q, q_rope_table)
+                # TPU_MLA_ABSORB_FULL_Q or TPU_MLA_SPARSE_FLAT_Q, q [T, H * 256]
+                # twice (2-D marks it).
+                if (
+                    not absorb_full_q
+                    and not fused_qb
+                    and envs.TPU_MLA_SPARSE_FLAT_Q
+                    and topk_indices is not None
+                    and envs.TPU_MLA_SPARSE_SPLIT_Q
+                ):
+                    q_flat_2d = q_flat.view(
+                        -1, self.num_heads * self.dcp_group_size * self.qk_head_dim
+                    )
+                    q_dcp_replicated = (q_flat_2d, q_flat_2d, q_rope_table)
+                else:
+                    q_dcp_replicated = (q_nope, q, q_rope_table)
             elif self.is_sparse:
                 q_dcp_replicated = (q_nope, q_pe)
             q_proj_layer = cast(DCPGroupColumnParallelLinear, self._q_proj_layer())

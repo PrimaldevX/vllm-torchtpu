@@ -219,7 +219,9 @@ def _admit(
             )
             if reason is None:
                 min_tokens = _PREFILL_MIN_TOKENS[cand_act_mode]
-                prefill_above = max(kernel.ROW_BUCKETS[-1], min_tokens - 1)
+                prefill_above = max(
+                    kernel.ROW_BUCKETS[-1], envs.bucket_gate_edge(min_tokens)
+                )
                 prefill_act_mode = cand_act_mode
             else:
                 logger.warning_once(

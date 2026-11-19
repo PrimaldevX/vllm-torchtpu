@@ -4930,7 +4930,7 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
     )
 
     def _run_dispatch(pad_rows: bool, act_mode: str, n_tok: int, pad_tail: int = 0):
-        prefill_above = 511 if act_mode == "w4a8" else 2047
+        prefill_above = envs.bucket_gate_edge(512 if act_mode == "w4a8" else 2048)
         body_fn = pm.adapter._op_body(
             pm.adapter._OpStatics(
                 topk=4,
@@ -4964,7 +4964,7 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
         return calls[0], np.asarray(out[0], dtype=np.float32)
 
     # 1. pad_rows=True: intermediate counts pad up cleanly through 96, and n > 96
-    #    dispatches to _tp_chain (below prefill_above) or _prefill_chain (above).
+    #    dispatches to _tp_chain (at <= prefill_above) or _prefill_chain (above).
     for n_tok, want_m in (
         (8, 16),
         (16, 16),
@@ -4993,8 +4993,10 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
 
     assert _run_dispatch(True, "w4a8", 97)[0] == ("tp_chain", 97)
     assert _run_dispatch(True, "w4a8", 128)[0] == ("tp_chain", 128)
+    assert _run_dispatch(True, "w4a8", 256)[0] == ("tp_chain", 256)
     assert _run_dispatch(True, "w4a8", 512)[0] == ("prefill", 512)
     assert _run_dispatch(True, "w4a16", 512)[0] == ("tp_chain", 512)
+    assert _run_dispatch(True, "w4a16", 1024)[0] == ("tp_chain", 1024)
     assert _run_dispatch(True, "w4a16", 2048)[0] == ("prefill", 2048)
 
     # 2. pad_rows=False: exact buckets (including 80 and 96) use decode, while
@@ -5007,8 +5009,8 @@ def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
 
 
 def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
-    """Verify arm_token_split_op, forward slot switching, and prefill_token_split.arm
-    for NVFP4 and FP8->FP4 MoE layers on TP8 and EP2xTP4 (w4a16 and w4a8)."""
+    """Verify arm_token_split_op, forward slot switching, prefill_token_split.arm,
+    and Dynamo dynamic-shape guard compatibility at T=512 (w4a8) and T=2048 (w4a16)."""
     import contextlib
 
     h = _build_precedence_harness(monkeypatch)
@@ -5060,7 +5062,7 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
         built_jax_ops.append((tag, split, prequant))
 
         def _op_callable(*args):
-            return ("split_out" if split else "unsplit_out", prequant, args)
+            return ("split_out", prequant, args) if split else ("unsplit_out", prequant, args)
 
         cache[key] = _op_callable
         return _op_callable
@@ -5112,9 +5114,9 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
     assert adapter.arm_token_split_op(r_no_pre.routed_experts, _Slot()) is None
 
     # 2. With FUSED_MOE_PREFILL_NVFP4_KERNEL=1 across (TP8, EP2xTP4) x (w4a16, w4a8),
-    #    arm_token_split_op attaches _OP_SPLIT_ATTR and TOKEN_SPLIT_MOE_ATTR, and
-    #    moe_tp_decode_nvfp4_forward switches cleanly when the slot is armed.
-    for act_mode, want_above in (("w4a16", 2047), ("w4a8", 511)):
+    #    arm_token_split_op returns bucket_gate_edge (1024 / 256) so T > edge never
+    #    collides with T <= 512 / T <= 2048 upper gates under Dynamo dynamic shapes.
+    for act_mode, want_above in (("w4a16", 1024), ("w4a8", 256)):
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
         adapter._OPS.clear()
@@ -5292,7 +5294,10 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
         return backbone
 
     token_buckets = [16, 32, 48, 64, 80, 96, 256, 512, 1024, 2048, 4096]
-    for act_mode, want_edge in (("w4a8", 511), ("w4a16", 2047)):
+    for act_mode, want_edge, min_bucket in (
+        ("w4a8", 256, 512),
+        ("w4a16", 1024, 2048),
+    ):
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
         adapter._OPS.clear()
@@ -5311,8 +5316,9 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
             split.rank_of(backbone.layers[1])
             is r_moe.routed_experts._moe_tp_decode_nvfp4_rank
         )
-        assert split.applies(want_edge + 1) is True
-        assert split.applies(want_edge) is False
+        assert [b for b in token_buckets if split.applies(b)] == [
+            b for b in token_buckets if b >= min_bucket
+        ]
 
     # Refuses cleanly when FUSED_MOE_PREFILL_NVFP4_KERNEL=0.
     monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "0")
@@ -5324,3 +5330,41 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
     assert adapter.arm(backbone_off) == 1
     assert pts.arm(backbone_off, token_buckets) is False
     assert getattr(backbone_off, pts.TOKEN_SPLIT_ATTR, None) is None
+
+
+def test_prefill_above_bucket_gate_edge_avoids_dynamo_specialization():
+    """Verify bucket_gate_edge(min_tokens) avoids Dynamo ConstraintViolationError
+    when combined with online_lse_combine_applies (`T > cap or T % 16 != 0`)."""
+    real_torch = pytest.importorskip("torch")
+    if not hasattr(real_torch, "_dynamo"):
+        pytest.skip("requires torch._dynamo")
+    from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
+
+    for min_bucket in (512, 2048):
+        good_edge = envs.bucket_gate_edge(min_bucket)
+        bad_edge = min_bucket - 1
+
+        def _make_step(edge_val: int, cap_val: int):
+            def _step(pos):
+                if not (pos.shape[0] > edge_val):
+                    return pos + 1
+                real_torch._check(pos.shape[0] % N_RANKS == 0)
+                if pos.shape[0] > cap_val or pos.shape[0] % 16 != 0:
+                    return pos + 2
+                return pos + 3
+
+            return _step
+
+        pos_good = real_torch.arange(min_bucket, dtype=real_torch.int64)
+        real_torch._dynamo.mark_dynamic(pos_good, 0)
+        exp_good = real_torch._dynamo.explain(_make_step(good_edge, min_bucket))(
+            pos_good
+        )
+        assert exp_good.graph_count == 1
+
+        pos_bad = real_torch.arange(min_bucket, dtype=real_torch.int64)
+        real_torch._dynamo.mark_dynamic(pos_bad, 0)
+        with pytest.raises(
+            ConstraintViolationError, match="specialized it to be a constant"
+        ):
+            real_torch._dynamo.explain(_make_step(bad_edge, min_bucket))(pos_bad)

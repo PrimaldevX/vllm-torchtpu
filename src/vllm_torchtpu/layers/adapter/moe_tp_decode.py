@@ -1825,8 +1825,10 @@ def _build_jax_op(
     op_prefix: str,
     make_body: Callable[[Any, int, str], Any],
     prequant: bool = False,
+    split: bool = False,
+    extra_key: tuple[Any, ...] = (),
 ):
-    key = (mesh, statics, prequant)
+    key = (mesh, statics, prequant, split, extra_key)
     op = cache.get(key)
     if op is not None:
         return op
@@ -1965,6 +1967,10 @@ def _arm_layers(
         assert not isinstance(topo, str)
         places = _chip_places(topo)
         all_reduce.check_chip_pairs(places)
+    if plan and envs.TPU_MOE_PREFILL_ROTATED_COLLECTIVES:
+        assert not isinstance(topo, str)
+        if topo.mesh not in _ROTATED_PLACES:
+            _ROTATED_PLACES[topo.mesh] = _rotated_places(topo)
     uncovered = [b for b in buckets if b not in _SELFTESTED_BUCKETS]
     if plan and uncovered:
         assert not isinstance(topo, str)
@@ -2029,19 +2035,33 @@ def _forward_armed(
     scale_attrs: tuple[str, str],
     log_tag: str,
     op_prequant_attr: str | None = None,
+    op_split_attr: str | None = None,
+    op_split_prequant_attr: str | None = None,
 ) -> torch.Tensor:
     padding = token_padding._padding_state
     assert padding is not None, f"{log_tag} needs the token-padding mask"
     sw13, ss13, sw2, ss2, bias, rank, e0 = (getattr(layer, n) for n in buffers)
     scores = moe_routing._apply_scoring_fn(layer.scoring_func, router_logits)
-    op = getattr(quant_method, op_attr)
+    split = False
+    if op_split_attr is not None:
+        split_slot = getattr(layer, TOKEN_SPLIT_MOE_ATTR, None)
+        split = split_slot is not None and split_slot.value is not None
+        if split:
+            assert split_slot is not None
+            split_slot.value = None
+    op = getattr(quant_method, op_split_attr if split else op_attr)
     extra: tuple = ()
     if op_prequant_attr is not None:
         slot = getattr(layer, PREQUANT_MOE_ATTR, None)
         prequant = None if slot is None else slot.value
         if slot is not None and prequant is not None:
             slot.value = None
-            op = getattr(quant_method, op_prequant_attr)
+            target_attr = (
+                op_split_prequant_attr
+                if split and op_split_prequant_attr is not None
+                else op_prequant_attr
+            )
+            op = getattr(quant_method, target_attr)
             extra = tuple(prequant)
     s13_attr, s2_attr = scale_attrs
     return op(

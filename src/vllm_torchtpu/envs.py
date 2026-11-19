@@ -1590,7 +1590,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layers (sigmoid + correction-bias top-k with renormalization, one FP8
     # shared expert, W4A8 block-quantized routed weights) with one op covering
     # routing, the shared expert, the routed experts and the all-reduce up to
-    # 64 tokens, and the GMM path plus a psum above that
+    # 96 tokens, and the GMM path plus a psum above that
     # (layers/adapter/moe_tp_decode_nvfp4.py). Needs TPU_MOE_SKIP_PADDED_TOKENS=1.
     "USE_MOE_TP_DECODE_NVFP4_KERNEL": env_bool("USE_MOE_TP_DECODE_NVFP4_KERNEL"),
     # With USE_MOE_TP_DECODE_NVFP4_KERNEL: serve mixed / prefill buckets at or

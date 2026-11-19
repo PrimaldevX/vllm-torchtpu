@@ -3358,3 +3358,321 @@ def test_adapter_op_body_w4a8_min_tokens_512_dispatch_small_shapes(
         np.testing.assert_array_equal(got_w4a8[0], got_w4a8[r])
     assert _rel_l2(got_w4a8[0, :n_valid], got_ref[0, :n_valid]) <= 0.08
     assert _cos_sim(got_w4a8[0, :n_valid], got_ref[0, :n_valid]) >= 0.998
+
+
+@pytest.mark.parametrize("gather_once", [False, True])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
+@pytest.mark.parametrize("cfg", [ADAPTER_SMALL_EP2TP4, ADAPTER_SMALL_TP8])
+def test_split_body_matches_unsplit_op_body_on_8_cpu_ranks(
+    _cpu8_worker_run: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    cfg: dict[str, int],
+    act_mode: mod.ActMode,
+    gather_once: bool,
+):
+    """TPU_PREFILL_SEQ_PARALLEL: moe_tp_decode_nvfp4._split_body on each core's
+    own_rows matches own_rows(unsplit _op_body) bit-for-bit on EP2xTP4 and TP8,
+    for both w4a16 and w4a8, single and multi-chunk combine, and NaN-poisoned
+    padded rows."""
+    if not _cpu8_worker_run:
+        return
+    _install_mock_tpu7x(monkeypatch)
+    _install_cpu_expert_emulator(monkeypatch)
+    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "0")
+    monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
+    monkeypatch.setenv("TPU_MOE_PREFILL_GATHER_ONCE", "1" if gather_once else "0")
+
+    rt = _load_nvfp4_adapter_for_test(monkeypatch)
+    adapter = rt.adapter
+    runner = _make_stub_runner(rt, cfg)
+    adm = adapter._admit(runner, N_RANKS)
+    assert not isinstance(adm, str), adm
+    statics = dataclasses.replace(adm.statics, prefill_above=64)
+
+    mesh = _cpu_or_any_mesh()
+    rep = NamedSharding(mesh, P())
+    shd = NamedSharding(mesh, P("d"))
+    w1, w2, s1, s2, sw1, ss1, sw2, ss2, e0 = _build_small_sharded_weights(
+        mesh, cfg, seed=401 + cfg["ep"]
+    )
+    ranks = jax.device_put(
+        jnp.arange(N_RANKS, dtype=jnp.int32).reshape(N_RANKS, 1), shd
+    )
+
+    unsplit_specs = (P(), P(), P(), P()) + (P("d"),) * 10
+    split_specs = (P("d"), P("d"), P(), P()) + (P("d"),) * 10
+
+    def _bits_u16(arr: Any) -> np.ndarray:
+        return np.asarray(
+            lax.bitcast_convert_type(jnp.asarray(arr, BF16), jnp.uint16),
+            dtype=np.uint16,
+        )
+
+    def _own_np(arr: np.ndarray, rank_idx: int) -> np.ndarray:
+        return np.asarray(prefill_v2.own_rows(jnp.asarray(arr), rank_idx, N_RANKS))
+
+    h, e = cfg["h"], cfg["e"]
+    rng = np.random.default_rng(505 + cfg["ep"] + (10 if act_mode == "w4a8" else 0))
+    bias = jax.device_put(
+        jnp.asarray(rng.uniform(-0.05, 0.05, size=(e,)).astype(np.float32)), rep
+    )
+
+    # Test both 1 combine chunk (tokens=128, chunk=2048) and 3 combine chunks
+    # (tokens=384, chunk=128) where own_rows != contiguous slice, with 5 padded
+    # NaN-poisoned rows.
+    for tokens, chunk_tokens in ((128, 2048), (384, 128)):
+        monkeypatch.setattr(prefill_v2, "_COMBINE_CHUNK_TOKENS", chunk_tokens)
+        fn_unsplit = jax.jit(
+            jax.shard_map(
+                adapter._op_body(statics, N_RANKS, "d"),
+                mesh=mesh,
+                in_specs=unsplit_specs,
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )
+        fn_split = jax.jit(
+            jax.shard_map(
+                adapter._split_body(statics, N_RANKS, "d"),
+                mesh=mesh,
+                in_specs=split_specs,
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )
+
+        x_np = (rng.standard_normal((tokens, h)) * 0.25).astype(np.float32)
+        n_valid = tokens - 5
+        x_np[n_valid:, :8] = np.nan
+        x_np[n_valid:, 8:16] = np.inf
+        sc_np = (1.0 / (1.0 + np.exp(-rng.standard_normal((tokens, e))))).astype(
+            np.float32
+        )
+        pm_np = np.zeros((tokens + 32,), dtype=bool)
+        pm_np[n_valid:tokens] = True
+
+        x_full = jnp.asarray(x_np, BF16)
+        sc_full = jnp.asarray(sc_np, F32)
+        pm_dev = jax.device_put(jnp.asarray(pm_np), rep)
+
+        unsplit_out = np.asarray(
+            fn_unsplit(
+                jax.device_put(x_full, rep),
+                jax.device_put(sc_full, rep),
+                bias,
+                pm_dev,
+                w1,
+                w2,
+                s1,
+                s2,
+                sw1,
+                ss1,
+                sw2,
+                ss2,
+                ranks,
+                e0,
+            )
+        ).reshape(N_RANKS, tokens, h)
+        assert np.isfinite(unsplit_out.astype(np.float32)).all()
+
+        x_split = jax.device_put(
+            jnp.concatenate(
+                [prefill_v2.own_rows(x_full, r, N_RANKS) for r in range(N_RANKS)],
+                axis=0,
+            ),
+            shd,
+        )
+        sc_split = jax.device_put(
+            jnp.concatenate(
+                [prefill_v2.own_rows(sc_full, r, N_RANKS) for r in range(N_RANKS)],
+                axis=0,
+            ),
+            shd,
+        )
+        split_out = np.asarray(
+            fn_split(
+                x_split,
+                sc_split,
+                bias,
+                pm_dev,
+                w1,
+                w2,
+                s1,
+                s2,
+                sw1,
+                ss1,
+                sw2,
+                ss2,
+                ranks,
+                e0,
+            )
+        ).reshape(N_RANKS, tokens // N_RANKS, h)
+
+        for r in range(N_RANKS):
+            np.testing.assert_array_equal(
+                _bits_u16(unsplit_out[r]), _bits_u16(unsplit_out[0])
+            )
+            np.testing.assert_array_equal(
+                _bits_u16(split_out[r]), _bits_u16(_own_np(unsplit_out[0], r))
+            )
+
+        # Positive control on multi-chunk: contiguous slicing instead of own_rows
+        # fails the comparison.
+        if prefill_v2.token_chunks(tokens) > 1:
+            bad_out = np.asarray(
+                fn_split(
+                    jax.device_put(x_full, shd),
+                    jax.device_put(sc_full, shd),
+                    bias,
+                    pm_dev,
+                    w1,
+                    w2,
+                    s1,
+                    s2,
+                    sw1,
+                    ss1,
+                    sw2,
+                    ss2,
+                    ranks,
+                    e0,
+                )
+            ).reshape(N_RANKS, tokens // N_RANKS, h)
+            assert not np.array_equal(
+                _bits_u16(bad_out[1]), _bits_u16(_own_np(unsplit_out[0], 1))
+            )
+
+        # Also verify prequant=(x_q, x_scale) path in w4a8 produces identical bits.
+        if act_mode == "w4a8" and tokens == 128:
+            xq_full, xs_full = prefill_v2._quantize_rows(x_full, FP8)
+            xq_split = jax.device_put(
+                jnp.concatenate(
+                    [prefill_v2.own_rows(xq_full, r, N_RANKS) for r in range(N_RANKS)],
+                    axis=0,
+                ),
+                shd,
+            )
+            xs_split = jax.device_put(
+                jnp.concatenate(
+                    [prefill_v2.own_rows(xs_full, r, N_RANKS) for r in range(N_RANKS)],
+                    axis=0,
+                ),
+                shd,
+            )
+            preq_specs = split_specs + (P("d"), P("d"))
+            fn_split_preq = jax.jit(
+                jax.shard_map(
+                    adapter._split_body(statics, N_RANKS, "d"),
+                    mesh=mesh,
+                    in_specs=preq_specs,
+                    out_specs=P("d"),
+                    check_vma=False,
+                )
+            )
+            preq_out = np.asarray(
+                fn_split_preq(
+                    x_split,
+                    sc_split,
+                    bias,
+                    pm_dev,
+                    w1,
+                    w2,
+                    s1,
+                    s2,
+                    sw1,
+                    ss1,
+                    sw2,
+                    ss2,
+                    ranks,
+                    e0,
+                    xq_split,
+                    xs_split,
+                )
+            ).reshape(N_RANKS, tokens // N_RANKS, h)
+            np.testing.assert_array_equal(_bits_u16(preq_out), _bits_u16(split_out))
+
+
+@pytest.mark.parametrize("gather_once", [False, True])
+@pytest.mark.parametrize("act_mode", ["w4a16", "w4a8"])
+@pytest.mark.parametrize("cfg", [GLM52_EP2TP4, GLM52_TP8])
+def test_split_body_lowers_to_tpu7x_without_partition_id(
+    _cpu8_worker_run: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    cfg: dict[str, int],
+    act_mode: mod.ActMode,
+    gather_once: bool,
+):
+    """GLM-5.2 _split_body lowers to TPU 7x StableHLO on an 8-device mesh with
+    zero partition-id ops across EP2xTP4 and TP8, w4a16 and w4a8."""
+    if not _cpu8_worker_run:
+        return
+    _install_mock_tpu7x(monkeypatch)
+
+    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "0")
+    monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
+    monkeypatch.setenv("TPU_MOE_PREFILL_GATHER_ONCE", "1" if gather_once else "0")
+
+    src_root = os.path.dirname(os.path.dirname(os.path.dirname(mod.__file__)))
+    assert src_root
+    rt = _load_nvfp4_adapter_for_test(monkeypatch)
+    # Restore real router_topk.select for authentic TPU lowering.
+    from vllm_torchtpu.kernels import router_topk
+
+    monkeypatch.setattr(rt.fp8_decode, "router_select", router_topk.select)
+    adapter = rt.adapter
+    runner = _make_stub_runner(rt, cfg)
+    adm = adapter._admit(runner, N_RANKS)
+    assert not isinstance(adm, str), adm
+
+    mesh = _cpu_or_any_mesh()
+    sds = jax.ShapeDtypeStruct
+    tokens = 4096
+    rows = tokens // N_RANKS
+    h, e, i, i_s, ep = cfg["h"], cfg["e"], cfg["i"], cfg["i_s"], cfg["ep"]
+    el = e // ep
+    b13 = h // cfg["qb1"]
+    b2 = i // cfg["bk2"]
+
+    specs = (P("d"), P("d"), P(), P()) + (P("d"),) * 10
+    args = (
+        sds((N_RANKS * rows, h), BF16),
+        sds((N_RANKS * rows, e), F32),
+        sds((e,), F32),
+        sds((tokens + 64,), jnp.bool_),
+        sds((N_RANKS * el, h, 2 * i), FP4),
+        sds((N_RANKS * el, i, h), FP4),
+        sds((N_RANKS * el, b13, 1, 2 * i), F32),
+        sds((N_RANKS * el, b2, 1, h), F32),
+        sds((N_RANKS * h, 2 * i_s), FP8),
+        sds((N_RANKS * 2 * i_s,), F32),
+        sds((N_RANKS * i_s, h), FP8),
+        sds((N_RANKS * h,), F32),
+        sds((N_RANKS, 1), jnp.int32),
+        sds((N_RANKS, 1), jnp.int32),
+    )
+    sharded = jax.shard_map(
+        adapter._split_body(adm.statics, N_RANKS, "d"),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=P("d"),
+        check_vma=False,
+    )
+    jitted = jax.jit(
+        sharded,
+        in_shardings=tuple(NamedSharding(mesh, s) for s in specs),
+        out_shardings=NamedSharding(mesh, P("d")),
+    )
+    nvfp4_kernel.build_expert_kernel_nvfp4.cache_clear()
+    prefill_v2.build_combine.cache_clear()
+    try:
+        hlo = jitted.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+    finally:
+        nvfp4_kernel.build_expert_kernel_nvfp4.cache_clear()
+        prefill_v2.build_combine.cache_clear()
+
+    assert "partition_id" not in hlo and "partition-id" not in hlo
+    assert f"fused_moe_prefill_nvfp4-t_{tokens}-e_{el}-i_{i}-is_{i_s}" in hlo
+    assert f"-{act_mode}-" in hlo

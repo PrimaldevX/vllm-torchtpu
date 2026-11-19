@@ -9,11 +9,16 @@ and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major
     pads ``x`` and ``scores`` to the next ``m in ROW_BUCKETS``, runs
     ``moe_tp_decode_nvfp4`` (W4A8 grouped FP4 decode kernel + in-kernel
     all-reduce), and slices ``[:n]``.
-  - At ``n in (16, 32, 48, 64)``, runs ``moe_tp_decode_nvfp4`` directly.
-  - At ``n > 64`` (mixed / prefill buckets), runs
+  - At ``n in (16, 32, 48, 64, 80, 96)``, runs ``moe_tp_decode_nvfp4`` directly.
+  - At ``n > 96`` (mixed / prefill buckets), runs
     ``fused_moe_prefill_nvfp4_stage_a`` when ``FUSED_MOE_PREFILL_NVFP4_KERNEL``
     is enabled and admitted above the mode cutoff, else ``moe_tp_decode._tp_chain``
     plus ``lax.psum`` on the same K-major FP4 weights and 4D block scales.
+  - With ``TPU_PREFILL_SEQ_PARALLEL=1`` and ``FUSED_MOE_PREFILL_NVFP4_KERNEL=1``,
+    ``arm_token_split_op`` builds the ``own_rows`` split variant (``_split_body``),
+    routing and quantizing each core's rows locally, all-gathering activations +
+    routes, and returning each core's scattered ``own_rows`` from
+    ``fused_moe_prefill_nvfp4_stage_a(..., scatter=True)``.
 
 Supports both EP x TP MoE (e.g. ``EP2xTP4`` or ``EP4xTP2`` via
 ``ENABLE_EXPERT_PARALLEL=true`` and ``TPU_MOE_EP_TP_SIZE``, where
@@ -41,6 +46,9 @@ logger = init_logger(__name__)
 
 _ENV_FLAG = "USE_MOE_TP_DECODE_NVFP4_KERNEL"
 _OP_ATTR = "_moe_tp_decode_nvfp4_op"
+_OP_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_prequant"
+_OP_SPLIT_ATTR = "_moe_tp_decode_nvfp4_op_split"
+_OP_SPLIT_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_split_prequant"
 _PREFILL_PROBE_ROWS = 128
 _PREFILL_MIN_TOKENS: dict[prefill_nvfp4.ActMode, int] = {
     "w4a16": 2048,
@@ -303,6 +311,8 @@ def _prefill_chain(
     st: _OpStatics,
     axis: str,
     e0,
+    x_q=None,
+    x_scale=None,
 ):
     """Reduced layer output via ``fused_moe_prefill_nvfp4_stage_a``."""
     logger.info(
@@ -311,6 +321,11 @@ def _prefill_chain(
         x.shape[0],
     )
     w, ids = fp8_decode._route(x, scores, bias, is_pad, st)
+    prequant_kw = (
+        {"x_q": x_q, "x_scale": x_scale}
+        if x_q is not None and st.prefill_act_mode == "w4a8"
+        else {}
+    )
     return prefill_nvfp4.fused_moe_prefill_nvfp4_stage_a(
         x,
         w13,
@@ -329,6 +344,7 @@ def _prefill_chain(
         routed_scale=st.routed_scale,
         act_mode=st.prefill_act_mode,
         w2_n_chunk=st.w2_n_chunk,
+        **prequant_kw,
     )
 
 
@@ -354,7 +370,6 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         e0,
         prequant,
     ):
-        del prequant
         if not prefill_nvfp4.can_use_fused_moe_prefill_nvfp4(
             x,
             w13,
@@ -403,6 +418,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             statics,
             axis,
             e0.reshape(()),
+            *prequant,
         )
 
     return fp8_decode._make_op_body(
@@ -444,14 +460,200 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     )
 
 
-def _get_op(mesh: Any, statics: _OpStatics):
+def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
+    """Per-rank body for ``TPU_PREFILL_SEQ_PARALLEL`` over ``own_rows``.
+
+    Each core receives its ``own_rows`` slice ``[T // n_ranks, H]`` of ``x`` and
+    ``scores``, routes locally, quantizes locally to ``FP8`` when
+    ``prefill_act_mode == "w4a8"``, all-gathers activations + routes across
+    ``axis``, and runs ``fused_moe_prefill_nvfp4_stage_a(..., scatter=True)``
+    (dropping the trailing ``all-gather`` after ``reduce-scatter``) on both
+    ``EP x TP`` (via ``e0``) and plain ``TP`` layers.
+    """
+
+    def body(
+        x,
+        scores,
+        bias,
+        pad_mask,
+        w13,
+        w2,
+        s13,
+        s2,
+        sw13,
+        ss13,
+        sw2,
+        ss2,
+        rank,
+        e0,
+        *prequant,
+    ):
+        n = x.shape[0] * n_ranks
+        if statics.prefill_above is None or n <= statics.prefill_above:
+            raise ValueError(
+                "the split NVFP4 MoE op serves only the prefill kernel's token "
+                f"counts, not {n}"
+            )
+        if not prefill_nvfp4.can_use_fused_moe_prefill_nvfp4(
+            jax.ShapeDtypeStruct((n, x.shape[1]), x.dtype),
+            w13,
+            w2,
+            s13,
+            s2,
+            sw13,
+            ss13,
+            sw2,
+            ss2,
+            jax.ShapeDtypeStruct((n, statics.topk), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n, statics.topk), jnp.int32),
+            act_mode=statics.prefill_act_mode,
+            w2_n_chunk=statics.w2_n_chunk,
+        ):
+            raise ValueError(
+                "the split NVFP4 MoE op requires an admitted "
+                f"fused_moe_prefill_nvfp4 shape (tokens={n}, "
+                f"act_mode={statics.prefill_act_mode})"
+            )
+        logger.info(
+            "moe_tp_decode_nvfp4: split fused MoE prefill kernel (%s) traced "
+            "for %d tokens",
+            statics.prefill_act_mode,
+            n,
+        )
+        # Read mesh index from `rank` data operand (never `lax.axis_index`,
+        # whose `partition-id` is refused by XLA's SPMD partitioner).
+        is_pad = fp8_decode.own_rows(pad_mask[:n], rank.reshape(()), n_ranks)
+        w, ids = fp8_decode._route(x, scores, bias, is_pad, statics)
+        core_major = bool(envs.TPU_MOE_PREFILL_GATHER_ONCE)
+        expert_start = e0.reshape(()).astype(jnp.int32) if statics.use_ep else None
+        rot_rank = rank.reshape(1) if rotated is not None and core_major else None
+        rs_table = rotated[1] if rotated is not None and core_major else None
+        cs_table = rotated[2] if rotated is not None and core_major else None
+
+        if statics.prefill_act_mode == "w4a8":
+            x_q, x_scale = (
+                prequant
+                if prequant
+                else fp8_decode._quantize_rows(x, jnp.float8_e4m3fn)
+            )
+            if core_major:
+                w, ids, x_scale = fp8_decode.gather_routes(w, ids, x_scale, axis)
+                if rotated is not None and fp8_decode.row_all_gather.supports(
+                    x_q.shape, x_q.dtype
+                ):
+                    x_q = fp8_decode.row_all_gather.all_gather(
+                        x_q, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis
+                    )
+                else:
+                    x_q = jax.lax.all_gather(x_q, axis, axis=0, tiled=True)
+            else:
+                x_q, x_scale, w, ids = (
+                    fp8_decode.gather_rows(a, axis)
+                    for a in (x_q, x_scale, w, ids.astype(jnp.int32))
+                )
+            return prefill_nvfp4.fused_moe_prefill_nvfp4_stage_a(
+                None,
+                w13,
+                w2,
+                s13,
+                s2,
+                sw13,
+                ss13,
+                sw2,
+                ss2,
+                None,
+                w,
+                ids.astype(jnp.int32),
+                axis_name=axis,
+                expert_start=expert_start,
+                routed_scale=statics.routed_scale,
+                act_mode="w4a8",
+                w2_n_chunk=statics.w2_n_chunk,
+                x_q=x_q,
+                x_scale=x_scale,
+                scatter=True,
+                core_major=core_major,
+                rank=rot_rank,
+                rs_table=rs_table,
+                cs_table=cs_table,
+            ).astype(x.dtype)
+
+        topk = ids.shape[1]
+        raw_routes = jnp.concatenate(
+            [ids.astype(jnp.int32), fp8_decode._as_words(w)], axis=1
+        )
+        if core_major:
+            packed = jax.lax.all_gather(raw_routes, axis, axis=0, tiled=True)
+            if rotated is not None and fp8_decode.row_all_gather.supports(
+                x.shape, x.dtype
+            ):
+                gx = fp8_decode.row_all_gather.all_gather(
+                    x, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis
+                )
+            else:
+                gx = jax.lax.all_gather(x, axis, axis=0, tiled=True)
+        else:
+            packed = fp8_decode.gather_rows(raw_routes, axis)
+            gx = fp8_decode.gather_rows(x, axis)
+        ids_full = packed[:, :topk]
+        w_full = fp8_decode._from_words(packed[:, topk:], w.dtype)
+        return prefill_nvfp4.fused_moe_prefill_nvfp4_stage_a(
+            gx,
+            w13,
+            w2,
+            s13,
+            s2,
+            sw13,
+            ss13,
+            sw2,
+            ss2,
+            None,
+            w_full,
+            ids_full,
+            axis_name=axis,
+            expert_start=expert_start,
+            routed_scale=statics.routed_scale,
+            act_mode="w4a16",
+            w2_n_chunk=statics.w2_n_chunk,
+            scatter=True,
+            core_major=core_major,
+            rank=rot_rank,
+            rs_table=rs_table,
+            cs_table=cs_table,
+        ).astype(x.dtype)
+
+    return body
+
+
+def _get_op(
+    mesh: Any,
+    statics: _OpStatics,
+    prequant: bool = False,
+    split: bool = False,
+):
     """One ``pallas.jax_op`` per distinct closure, built at arming."""
+    if split:
+        rotated = fp8_decode._rotated_tables(mesh)
+        extra_key = (
+            bool(envs.TPU_MOE_PREFILL_GATHER_ONCE),
+            rotated is not None,
+            bool(rotated is not None and envs.TPU_MOE_PREFILL_COMBINE_SCATTER),
+        )
+        make_body = lambda st, n_ranks, axis: _split_body(  # noqa: E731
+            st, n_ranks, axis, rotated
+        )
+    else:
+        extra_key = ()
+        make_body = _op_body
     return fp8_decode._build_jax_op(
         _OPS,
         mesh,
         statics,
         op_prefix="pallas::moe_tp_decode_nvfp4",
-        make_body=_op_body,
+        make_body=make_body,
+        prequant=prequant,
+        split=split,
+        extra_key=extra_key,
     )
 
 
@@ -478,10 +680,35 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
     )
 
 
+def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] | None:
+    """``TPU_PREFILL_SEQ_PARALLEL``: build (at load, outside Dynamo) the split
+    variant of an armed NVFP4/FP4 layer's op when ``FUSED_MOE_PREFILL_NVFP4_KERNEL``
+    is active and admitted on ``layer``. Returns ``(mesh, prefill_above, rank)``
+    or ``None``."""
+    if not envs.FUSED_MOE_PREFILL_NVFP4_KERNEL:
+        return None
+    op = getattr(layer.quant_method, _OP_ATTR, None)
+    if op is None:
+        return None
+    entry = next(((k, v) for k, v in _OPS.items() if v is op), None)
+    if entry is None:
+        return None
+    (mesh, statics, prequant, split, *_), _ = entry
+    if prequant or split or statics.prefill_above is None:
+        return None
+    method = layer.quant_method
+    setattr(method, _OP_SPLIT_ATTR, _get_op(mesh, statics, split=True))
+    if getattr(method, _OP_PREQUANT_ATTR, None) is not None:
+        setattr(method, _OP_SPLIT_PREQUANT_ATTR, _get_op(mesh, statics, True, True))
+    setattr(layer, fp8_decode.TOKEN_SPLIT_MOE_ATTR, slot)
+    return mesh, statics.prefill_above, layer._moe_tp_decode_nvfp4_rank
+
+
 def moe_tp_decode_nvfp4_forward(
     quant_method: Any, layer: Any, x: torch.Tensor, router_logits: torch.Tensor
 ) -> torch.Tensor:
-    """Forward of an armed NVFP4/FP4 layer: reduced ``shared + scale * routed``."""
+    """Forward of an armed NVFP4/FP4 layer: reduced ``shared + scale * routed``
+    (or scattered ``own_rows`` when ``TPU_PREFILL_SEQ_PARALLEL`` sets the slot)."""
     scale_attrs = (
         ("w13_weight_scale", "w2_weight_scale")
         if hasattr(layer, "w13_weight_scale")
@@ -496,4 +723,7 @@ def moe_tp_decode_nvfp4_forward(
         buffers=_BUFFERS,
         scale_attrs=scale_attrs,
         log_tag="moe_tp_decode_nvfp4",
+        op_prequant_attr=_OP_PREQUANT_ATTR,
+        op_split_attr=_OP_SPLIT_ATTR,
+        op_split_prequant_attr=_OP_SPLIT_PREQUANT_ATTR,
     )

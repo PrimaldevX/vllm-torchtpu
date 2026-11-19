@@ -608,17 +608,20 @@ class TokenSplit:
         moe_slot: PrequantSlot,
         rank_path: str,
         places=None,
+        rank_attr: str = "_moe_tp_decode_rank",
     ):
         """`rank_path`: the attribute path from the first split layer to the
         MoE stage that holds this core's index in `mesh` as int32 [1, 1] data
         (the MoE op's rank operand). The split reads the buffer through that
-        path, so the graph lifts it under the name the MoE layer gives it and
-        buckets with and without the split share their compiled pieces.
-        `places` ((chip coords, core on chip) per mesh index) turns on the
-        rotated reduce-scatter and all-gather; they read the core's index from
-        small_all_reduce_op's rank buffer, which o_proj's path already lifts."""
+        path (`rank_attr`), so the graph lifts it under the name the MoE layer
+        gives it and buckets with and without the split share their compiled
+        pieces. `places` ((chip coords, core on chip) per mesh index) turns on
+        the rotated reduce-scatter and all-gather; they read the core's index
+        from small_all_reduce_op's rank buffer, which o_proj's path already
+        lifts."""
         self.ranks = int(mesh.size)
         self.rank_path = rank_path
+        self.rank_attr = rank_attr
         self.first_layer = first_layer
         self.edge = edge
         self.moe_slot = moe_slot
@@ -652,7 +655,7 @@ class TokenSplit:
         stage = layer
         for name in self.rank_path.split("."):
             stage = getattr(stage, name)
-        return stage._moe_tp_decode_rank
+        return getattr(stage, self.rank_attr)
 
     def own_rows(self, x: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
         return self._own(x, rank)
@@ -922,14 +925,17 @@ def _arm_quantized_gather(backbone) -> None:
 
 def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     """Give the target model's DeepseekV2Model a TokenSplit when every MoE
-    layer runs moe_tp_decode's stage-A prefill kernel, the attention is the
-    TPU MLA wrapper and every bucket the split serves divides into the MoE's
-    chunk blocks; otherwise log why and keep today's path. Same decision on
-    every rank (it reads only the model and the config)."""
+    layer runs moe_tp_decode's or moe_tp_decode_nvfp4's stage-A prefill kernel,
+    the attention is the TPU MLA wrapper and every bucket the split serves
+    divides into the MoE's chunk blocks; otherwise log why and keep today's
+    path. Same decision on every rank (it reads only the model and the config)."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
     from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
 
     from vllm_torchtpu.layers.adapter.moe_tp_decode import arm_token_split_op
+    from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+        arm_token_split_op as arm_nvfp4_token_split_op,
+    )
 
     backbones = [m for m in model.modules() if isinstance(m, DeepseekV2Model)]
     if len(backbones) != 1:
@@ -951,6 +957,8 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     if reason is None:
         for runner in runners:
             op = arm_token_split_op(runner.routed_experts, slot)
+            if op is None:
+                op = arm_nvfp4_token_split_op(runner.routed_experts, slot)
             if op is None:
                 reason = "a MoE layer has no moe_tp_decode stage-A prefill kernel"
                 break
@@ -985,8 +993,14 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     assert first is not None
     stage = runners[0].routed_experts
     rank_path = next(n for n, m in backbone.layers[first].named_modules() if m is stage)
+    rank_attr = (
+        "_moe_tp_decode_nvfp4_rank"
+        if hasattr(stage, "_moe_tp_decode_nvfp4_rank")
+        and not hasattr(stage, "_moe_tp_decode_rank")
+        else "_moe_tp_decode_rank"
+    )
     places = _rotated_places(mesh) if envs.TPU_PREFILL_ROTATED_COLLECTIVES else None
-    split = TokenSplit(mesh, first, edge, slot, rank_path, places)
+    split = TokenSplit(mesh, first, edge, slot, rank_path, places, rank_attr=rank_attr)
     setattr(backbone, TOKEN_SPLIT_ATTR, split)
     if split.quantized_gather:
         _arm_quantized_gather(backbone)

@@ -513,8 +513,13 @@ def _metrics(
         (32, True),
         (48, True),
         (64, True),
+        (80, True),
+        (96, True),
         (8, False),
         (24, False),
+        (72, False),
+        (88, False),
+        (112, False),
         (128, False),
     ],
 )
@@ -608,6 +613,7 @@ def test_refuses_misaligned_w2_n_chunk(monkeypatch):
 def test_default_vmem_headroom_and_kernel_name(monkeypatch):
     info = _tpu7x()
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    assert kernel.ROW_BUCKETS == (16, 32, 48, 64, 80, 96)
 
     default_ep = kernel.kernel_name(128, 16, 6144, 512, 256, N_RANKS, 256, fast=True)
     assert default_ep == (
@@ -619,17 +625,19 @@ def test_default_vmem_headroom_and_kernel_name(monkeypatch):
     )
 
     # VMEM plan & admission across EP2xTP4 (g=1, nb=4) and TP8 (g=2, nb=4) at
-    # m=16,32,64 with >11 MiB headroom below the 56 MiB cap.
+    # m=16..96: >=11 MiB margin below the 56 MiB cap up to m=64, and >=5 MiB at
+    # m=80,96 while keeping nb=4 ring slots.
     cap_bytes = int(info.vmem_capacity_bytes * nvfp4_kernel_impl.VMEM_FRACTION)
-    for cfg, exp_g in ((GLM52_EP2TP4, 1), (GLM52_TP8, 2)):
+    for cfg, exp_g in ((GLM52_EP2TP4, 1), (GLM52_EP2TP4_B256, 1), (GLM52_TP8, 2)):
         g_def = kernel.group_size(cfg["i"], cfg["e"] // cfg["ep"])
         assert g_def == exp_g
         b13 = cfg["h"] // cfg["b13"]
         b2 = cfg["i"] // cfg["b2"]
         for rows in kernel.ROW_BUCKETS:
+            assert all_reduce.supported(N_RANKS, rows, cfg["h"], info)
             shps = _shapes(rows, cfg)
             spec = all_reduce.make_spec(N_RANKS, rows, cfg["h"])
-            plan_def = nvfp4_kernel_impl._vmem_plan(
+            sel = nvfp4_kernel_impl._select_vmem_plan(
                 rows,
                 cfg["h"],
                 cfg["i"],
@@ -641,8 +649,9 @@ def test_default_vmem_headroom_and_kernel_name(monkeypatch):
                 info,
                 spec,
             )
-            assert plan_def is not None
-            assert cap_bytes - plan_def[1] >= 11 * 2**20
+            assert sel is not None and sel[0] == 4
+            min_margin = (11 if rows <= 64 else 5) * 2**20
+            assert cap_bytes - sel[2] >= min_margin
             assert kernel.can_use_moe_tp_decode_nvfp4(
                 *shps, topk=cfg["topk"], n_ranks=N_RANKS
             )
@@ -4078,13 +4087,15 @@ def test_selftest_covers_only_untested_buckets(monkeypatch):
     nvfp4_runner = h.make_runner("model.layers.0.mlp", "nvfp4")
     monkeypatch.setenv("USE_MOE_TP_DECODE_KERNEL", "0")
     h.arm_in_runner_order(h.Model(nvfp4_runner))
-    assert tested == [[(32, 2048), (48, 2048), (64, 2048)]]
+    assert tested == [[(32, 2048), (48, 2048), (64, 2048), (80, 2048), (96, 2048)]]
     got_buckets = set(h.pm.fp8_decode._SELFTESTED_BUCKETS)
     assert got_buckets == {
         (16, 2048),
         (32, 2048),
         (48, 2048),
         (64, 2048),
+        (80, 2048),
+        (96, 2048),
         (32, 4096),
     }
 
@@ -4667,10 +4678,15 @@ def test_ep4xtp2_adaptive_nb_ag_pairs_and_fp8_requant_bridge(monkeypatch):
     info = _tpu7x()
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
 
-    glm52_ep4tp2 = dict(
-        h=6144, e=256, i=1024, fs=256, topk=8, b13=512, b2=512, ep=4
-    )
-    for rows, want_nb in ((16, 3), (32, 3), (48, 3), (64, 2)):
+    glm52_ep4tp2 = dict(h=6144, e=256, i=1024, fs=256, topk=8, b13=512, b2=512, ep=4)
+    for rows, want_nb in (
+        (16, 3),
+        (32, 3),
+        (48, 3),
+        (64, 2),
+        (80, 2),
+        (96, 2),
+    ):
         shps = _shapes(rows, glm52_ep4tp2)
         assert kernel.can_use_moe_tp_decode_nvfp4(
             *shps,
@@ -4775,14 +4791,8 @@ def test_ep4xtp2_adaptive_nb_ag_pairs_and_fp8_requant_bridge(monkeypatch):
     assert captured[0][7] is lyr.w2_weight_scale_inv
 
 
-
 def test_concat_fp4_fn_has_jax_array_type_annotations():
     import ast
-    import inspect
-    import pathlib
-
-    import jax
-    import jax.numpy as jnp
 
     fp8_path = (
         pathlib.Path(__file__).resolve().parents[2]
@@ -4810,3 +4820,507 @@ def test_concat_fp4_fn_has_jax_array_type_annotations():
     assert sig.return_annotation is jax.Array
     out = fn2(jnp.ones((2, 4), dtype=jnp.int8), jnp.zeros((3, 4), dtype=jnp.int8))
     assert out.shape == (5, 4)
+
+
+def test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch(monkeypatch):
+    """Verify m=80 and m=96 keep nb=4 on GLM-5.2 TP8 & EP2xTP4, lower cleanly to
+    TPU 7x, pad 65..79 -> 80 and 81..95 -> 96 when TPU_MOE_TP_DECODE_PAD_ROWS=1,
+    and dispatch n > 96 to Stage-A prefill or _tp_chain."""
+    info = _tpu7x()
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    devs = jax.devices()[:1]
+    mesh = Mesh(np.asarray(devs), ("d",))
+    sds = jax.ShapeDtypeStruct
+    specs = (P("d"), P("d"), P(), P(), P("d"), P("d")) + (P("d"),) * 8
+
+    for cfg, tag_mid in (
+        (GLM52_TP8, "-h_6144-i_256-g_2-fs_256-nb_4-n_8-sm-pairs_16-pieces_16-fast"),
+        (
+            GLM52_EP2TP4,
+            "-h_6144-i_512-g_1-fs_256-nb_4-n_8-sm-ne_256-pairs_16-pieces_16-fast",
+        ),
+    ):
+        for rows in (80, 96):
+            shps = _shapes(rows, cfg)
+            assert kernel.can_use_moe_tp_decode_nvfp4(
+                *shps,
+                topk=cfg["topk"],
+                n_ranks=N_RANKS,
+                ag_pairs=16,
+                exchange_pieces=16,
+            )
+            abstract_args = (
+                shps[0],
+                shps[1],
+                shps[2],
+                sds((1,), jnp.int32),
+                sds((1, 1), jnp.int32),
+                sds((1, 1), jnp.int32),
+                *shps[3:],
+            )
+
+            def body(x_s, s_s, b_s, nv_s, r_s, e0_s, *ws_s, _topk=cfg["topk"]):
+                return kernel.moe_tp_decode_nvfp4(
+                    x_s,
+                    s_s,
+                    b_s,
+                    nv_s[0],
+                    r_s.reshape(()),
+                    *ws_s,
+                    e0_s.reshape(()),
+                    routed_scale=ROUTED_SCALE,
+                    topk=_topk,
+                    n_ranks=N_RANKS,
+                    fast=True,
+                    hbm_operands=True,
+                    ag_pairs=16,
+                    exchange_pieces=16,
+                )
+
+            fn = jax.jit(
+                jax.shard_map(
+                    body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+                )
+            )
+            hlo = fn.trace(*abstract_args).lower(lowering_platforms=("tpu",)).as_text()
+            assert "tpu_custom_call" in hlo
+            assert f"-m_{rows}{tag_mid}" in hlo
+
+    # Verify _op_body routing across 1..2048 with pad_rows=False and pad_rows=True.
+    pm = _load_precedence_modules(monkeypatch)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    from jax._src.pallas.mosaic import tpu_info as mosaic_tpu_info
+
+    monkeypatch.setattr(mosaic_tpu_info, "get_tpu_info", lambda: info)
+
+    calls: list[tuple[str, int]] = []
+
+    def _spy_decode(x_in, _sc, _b, n_valid, *_rest, **_kw):
+        m = int(x_in.shape[0])
+        calls.append(("decode", m))
+        rows_iota = jnp.arange(m, dtype=jnp.int32)[:, None]
+        vals = jnp.where(
+            rows_iota < n_valid,
+            (rows_iota + 1).astype(BF16),
+            jnp.zeros((m, 1), BF16),
+        )
+        return jnp.broadcast_to(vals, x_in.shape)
+
+    def _spy_tp_chain(x_in, *_a, **_k):
+        calls.append(("tp_chain", int(x_in.shape[0])))
+        return jnp.full_like(x_in, 2.0)
+
+    def _spy_prefill(x_in, *_a, **_k):
+        calls.append(("prefill", int(x_in.shape[0])))
+        return jnp.full_like(x_in, 9.0)
+
+    monkeypatch.setattr(pm.adapter.kernel, "moe_tp_decode_nvfp4", _spy_decode)
+    monkeypatch.setattr(pm.fp8_decode, "_tp_chain", _spy_tp_chain)
+    monkeypatch.setattr(pm.adapter, "_prefill_chain", _spy_prefill)
+
+    w_nvfp4 = (
+        jnp.zeros((16, 2048, 512), FP4),
+        jnp.zeros((16, 256, 2048), FP4),
+        jnp.ones((16, 4, 1, 512), F32),
+        jnp.ones((16, 1, 1, 2048), F32),
+        jnp.zeros((2048, 256), FP8),
+        jnp.ones((256,), F32),
+        jnp.zeros((128, 2048), FP8),
+        jnp.ones((2048,), F32),
+    )
+
+    def _run_dispatch(pad_rows: bool, act_mode: str, n_tok: int, pad_tail: int = 0):
+        prefill_above = 511 if act_mode == "w4a8" else 2047
+        body_fn = pm.adapter._op_body(
+            pm.adapter._OpStatics(
+                topk=4,
+                routed_scale=ROUTED_SCALE,
+                activation="silu",
+                use_sparse_core=False,
+                onehot_threshold=0,
+                pad_rows=pad_rows,
+                prefill_above=prefill_above,
+                prefill_act_mode=act_mode,  # type: ignore[arg-type]
+            ),
+            n_ranks=N_RANKS,
+            axis="d",
+        )
+        pmask = np.zeros((max(n_tok, 96),), dtype=bool)
+        if pad_tail:
+            pmask[n_tok - pad_tail : n_tok] = True
+        ops = (
+            jnp.zeros((n_tok, 2048), BF16),
+            jnp.zeros((n_tok, 16), F32),
+            jnp.zeros((16,), F32),
+            jnp.asarray(pmask),
+            *w_nvfp4,
+            jnp.zeros((1, 1), jnp.int32),
+            jnp.zeros((1, 1), jnp.int32),
+        )
+        calls.clear()
+        out = jax.vmap(body_fn, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
+        assert out.shape == (2, n_tok, 2048)
+        assert len(calls) == 1
+        return calls[0], np.asarray(out[0], dtype=np.float32)
+
+    # 1. pad_rows=True: intermediate counts pad up cleanly through 96, and n > 96
+    #    dispatches to _tp_chain (below prefill_above) or _prefill_chain (above).
+    for n_tok, want_m in (
+        (8, 16),
+        (16, 16),
+        (24, 32),
+        (40, 48),
+        (55, 64),
+        (65, 80),
+        (72, 80),
+        (79, 80),
+        (80, 80),
+        (81, 96),
+        (88, 96),
+        (95, 96),
+        (96, 96),
+    ):
+        pad_tail = 3 if n_tok >= 16 else 0
+        tag, out = _run_dispatch(True, "w4a8", n_tok, pad_tail=pad_tail)
+        want_nv = n_tok - pad_tail
+        assert tag == ("decode", want_m)
+        want_col = np.where(
+            np.arange(n_tok) < want_nv,
+            np.arange(1, n_tok + 1, dtype=np.float32),
+            0.0,
+        )
+        np.testing.assert_array_equal(out[:, 0], want_col)
+
+    assert _run_dispatch(True, "w4a8", 97)[0] == ("tp_chain", 97)
+    assert _run_dispatch(True, "w4a8", 128)[0] == ("tp_chain", 128)
+    assert _run_dispatch(True, "w4a8", 512)[0] == ("prefill", 512)
+    assert _run_dispatch(True, "w4a16", 512)[0] == ("tp_chain", 512)
+    assert _run_dispatch(True, "w4a16", 2048)[0] == ("prefill", 2048)
+
+    # 2. pad_rows=False: exact buckets (including 80 and 96) use decode, while
+    #    intermediate counts 65..79 and 81..95 fall through to _tp_chain.
+    assert _run_dispatch(False, "w4a8", 80)[0] == ("decode", 80)
+    assert _run_dispatch(False, "w4a8", 96)[0] == ("decode", 96)
+    assert _run_dispatch(False, "w4a8", 72)[0] == ("tp_chain", 72)
+    assert _run_dispatch(False, "w4a8", 88)[0] == ("tp_chain", 88)
+    assert _run_dispatch(False, "w4a8", 97)[0] == ("tp_chain", 97)
+
+
+def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
+    """Verify arm_token_split_op, forward slot switching, and prefill_token_split.arm
+    for NVFP4 and FP8->FP4 MoE layers on TP8 and EP2xTP4 (w4a16 and w4a8)."""
+    import contextlib
+
+    h = _build_precedence_harness(monkeypatch)
+    pm = h.pm
+    t = pm.torch
+    adapter = pm.adapter
+    fp8_decode = pm.fp8_decode
+
+    from jax._src.pallas.mosaic import tpu_info as mosaic_tpu_info
+
+    monkeypatch.setattr(mosaic_tpu_info, "get_tpu_info", _tpu7x)
+
+    class _FakeMesh:
+        size = N_RANKS
+        axis_names = ("d",)
+        shape = {"d": N_RANKS}
+
+    hashable_mesh = _FakeMesh()
+    monkeypatch.setattr(
+        fp8_decode,
+        "_topology",
+        lambda: SimpleNamespace(mesh=hashable_mesh, mesh_index=0),
+    )
+
+    # Restore real adapter._get_op (which _build_precedence_harness stubbed) so
+    # _OPS registers real keys and builds both unsplit and split ops.
+    built_jax_ops: list[tuple[str, bool, bool]] = []
+
+    def _stub_build_jax_op(
+        cache,
+        mesh,
+        statics,
+        *,
+        op_prefix,
+        make_body,
+        prequant=False,
+        split=False,
+        extra_key=(),
+    ):
+        key = (mesh, statics, prequant, split, extra_key)
+        if key in cache:
+            return cache[key]
+        # Build the body closure to verify it constructs cleanly without error.
+        _ = make_body(statics, int(mesh.size), mesh.axis_names[0])
+        tag = (
+            f"{op_prefix}:split={split}:preq={prequant}"
+            f":{statics.prefill_act_mode}:ep={statics.use_ep}"
+        )
+        built_jax_ops.append((tag, split, prequant))
+
+        def _op_callable(*args):
+            return ("split_out" if split else "unsplit_out", prequant, args)
+
+        cache[key] = _op_callable
+        return _op_callable
+
+    def _real_style_get_op(mesh, statics, prequant=False, split=False):
+        make_body = (
+            (lambda st, nr, ax: adapter._split_body(st, nr, ax, None))
+            if split
+            else adapter._op_body
+        )
+        return adapter.fp8_decode._build_jax_op(
+            adapter._OPS,
+            mesh,
+            statics,
+            op_prefix="pallas::moe_tp_decode_nvfp4",
+            make_body=make_body,
+            prequant=prequant,
+            split=split,
+        )
+
+    monkeypatch.setattr(fp8_decode, "_build_jax_op", _stub_build_jax_op)
+    monkeypatch.setattr(adapter, "_get_op", _real_style_get_op)
+
+    class _Slot:
+        def __init__(self):
+            self.value = None
+
+    for k, v in {
+        "USE_MOE_TP_DECODE_NVFP4_KERNEL": "1",
+        "TPU_MOE_SKIP_PADDED_TOKENS": "1",
+        "USE_MOE_TP_DECODE_KERNEL": "0",
+        "FUSED_MOE_DECODE_KERNEL": "0",
+        "USE_MOE_FUSED_EP_KERNEL": "0",
+        "TPU_MOE_COLLECTION_CHUNK_SIZE": "0",
+        "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(
+        fp8_decode.token_padding,
+        "_padding_state",
+        SimpleNamespace(local_padding_mask=t.zeros(96, dtype=t.uint8)),
+    )
+
+    # 1. With FUSED_MOE_PREFILL_NVFP4_KERNEL=0, arm_token_split_op returns None.
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "0")
+    adapter._OPS.clear()
+    r_no_pre = h.make_runner("model.layers.0.mlp", "nvfp4")
+    assert adapter.arm(h.Model(r_no_pre)) == 1
+    assert adapter.arm_token_split_op(r_no_pre.routed_experts, _Slot()) is None
+
+    # 2. With FUSED_MOE_PREFILL_NVFP4_KERNEL=1 across (TP8, EP2xTP4) x (w4a16, w4a8),
+    #    arm_token_split_op attaches _OP_SPLIT_ATTR and TOKEN_SPLIT_MOE_ATTR, and
+    #    moe_tp_decode_nvfp4_forward switches cleanly when the slot is armed.
+    for act_mode, want_above in (("w4a16", 2047), ("w4a8", 511)):
+        monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
+        monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
+        adapter._OPS.clear()
+        r_tp8 = h.make_runner("model.layers.1.mlp", "nvfp4")
+        r_ep2 = h.make_runner(
+            "model.layers.2.mlp", "nvfp4", use_ep=True, ep_size=2, tp_size=4
+        )
+        assert adapter.arm(h.Model(r_tp8, r_ep2)) == 2
+        for rnr in (r_tp8, r_ep2):
+            lyr = rnr.routed_experts
+            qm = lyr.quant_method
+            slot = _Slot()
+            res = adapter.arm_token_split_op(lyr, slot)
+            assert res is not None
+            mesh_out, above_out, rank_out = res
+            assert int(mesh_out.size) == N_RANKS
+            assert above_out == want_above
+            assert rank_out is lyr._moe_tp_decode_nvfp4_rank
+            assert getattr(lyr, fp8_decode.TOKEN_SPLIT_MOE_ATTR) is slot
+            assert getattr(qm, adapter._OP_SPLIT_ATTR, None) is not None
+
+            x_in = t.zeros(16, 2048, dtype=t.bfloat16)
+            logits_in = t.zeros(16, lyr.global_num_experts, dtype=t.float32)
+
+            # Slot empty -> regular _OP_ATTR.
+            kind0, preq0, args0 = adapter.moe_tp_decode_nvfp4_forward(
+                qm, lyr, x_in, logits_in
+            )
+            assert (kind0, preq0, len(args0)) == ("unsplit_out", False, 14)
+
+            # Slot filled -> _OP_SPLIT_ATTR, and slot resets to None immediately.
+            slot.value = True
+            kind1, preq1, args1 = adapter.moe_tp_decode_nvfp4_forward(
+                qm, lyr, x_in, logits_in
+            )
+            assert (kind1, preq1, len(args1)) == ("split_out", False, 14)
+            assert slot.value is None
+
+            # Subsequent call with empty slot -> regular _OP_ATTR again.
+            kind2, _, _ = adapter.moe_tp_decode_nvfp4_forward(qm, lyr, x_in, logits_in)
+            assert kind2 == "unsplit_out"
+
+    # 3. End-to-end prefill_token_split.arm integration on a mock DeepseekV2Model
+    #    whose MoE layers are armed by moe_tp_decode_nvfp4 (EP2xTP4, w4a8 & w4a16).
+    src_root = pathlib.Path(envs.__file__).resolve().parent
+    has_torch_tpu = _has_real_module("torch_tpu")
+    if not has_torch_tpu:
+        linear_mod = sys.modules["vllm_torchtpu.layers.adapter.linear_common"]
+        monkeypatch.setattr(linear_mod, "PrequantSlot", _Slot, raising=False)
+        rmsnorm_stub = types.ModuleType("vllm_torchtpu.layers.adapter.rmsnorm")
+        rmsnorm_stub.norm_qkva_off = contextlib.nullcontext  # type: ignore[attr-defined]
+        monkeypatch.setitem(
+            sys.modules, "vllm_torchtpu.layers.adapter.rmsnorm", rmsnorm_stub
+        )
+        monkey_sar = types.ModuleType(
+            "vllm_torchtpu.layers.adapter.small_all_reduce_op"
+        )
+        monkey_sar._RANK = t.zeros(1, 1, dtype=t.int32)  # type: ignore[attr-defined]
+        monkey_sar.retain = lambda x: x  # type: ignore[attr-defined]
+        monkey_sar.rotated_places = lambda *_a, **_k: None  # type: ignore[attr-defined]
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_torchtpu.layers.adapter.small_all_reduce_op",
+            monkey_sar,
+        )
+        monkeypatch.setattr(
+            sys.modules["vllm_torchtpu.layers.adapter"],
+            "rmsnorm",
+            rmsnorm_stub,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            sys.modules["vllm_torchtpu.layers.adapter"],
+            "small_all_reduce_op",
+            monkey_sar,
+            raising=False,
+        )
+        mla_cls = type("VllmTPUMultiHeadLatentAttentionWrapper", (), {})
+        mla_mod = types.ModuleType(
+            "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op"
+        )
+        mla_mod.VllmTPUMultiHeadLatentAttentionWrapper = mla_cls  # type: ignore[attr-defined]
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op",
+            mla_mod,
+        )
+        dsv2_mod = types.ModuleType("vllm.model_executor.models.deepseek_v2")
+        dsv2_mod.DeepseekV2Model = type("DeepseekV2Model", (t.nn.Module,), {})  # type: ignore[attr-defined]
+        dsv2_mod.DeepseekV2MLAAttention = type("DeepseekV2MLAAttention", (), {})  # type: ignore[attr-defined]
+        dsv2_mod.DeepseekV2MoE = type("DeepseekV2MoE", (t.nn.Module,), {})  # type: ignore[attr-defined]
+        monkeypatch.setitem(
+            sys.modules, "vllm.model_executor.models.deepseek_v2", dsv2_mod
+        )
+        monkeypatch.setattr(
+            sys.modules["vllm.distributed"],
+            "get_pp_group",
+            lambda: SimpleNamespace(world_size=1),
+            raising=False,
+        )
+        pts_spec = importlib.util.spec_from_file_location(
+            "vllm_torchtpu.layers.adapter.prefill_token_split",
+            src_root / "layers/adapter/prefill_token_split.py",
+        )
+        assert pts_spec is not None and pts_spec.loader is not None
+        pts = importlib.util.module_from_spec(pts_spec)
+        monkeypatch.setitem(
+            sys.modules, "vllm_torchtpu.layers.adapter.prefill_token_split", pts
+        )
+        pts_spec.loader.exec_module(pts)
+    else:
+        pts = importlib.import_module(
+            "vllm_torchtpu.layers.adapter.prefill_token_split"
+        )
+        dsv2_mod = importlib.import_module("vllm.model_executor.models.deepseek_v2")
+        mla_cls = importlib.import_module(
+            "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op"
+        ).VllmTPUMultiHeadLatentAttentionWrapper
+        monkeypatch.setattr(
+            importlib.import_module("vllm.distributed"),
+            "get_pp_group",
+            lambda: SimpleNamespace(world_size=1),
+        )
+
+    monkeypatch.setattr(pts, "_UPSTREAM_MODEL_FORWARD", lambda *_a, **_k: None)
+    monkeypatch.setattr(pts, "_token_op", lambda _m, kind: f"tok_op_{kind}")
+    monkeypatch.setenv("TPU_PREFILL_ROTATED_COLLECTIVES", "0")
+    monkeypatch.setenv("TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS", "256")
+
+    def _build_backbone(runner_moe):
+        mla = mla_cls.__new__(mla_cls)
+        mla.q_lora_rank = 1536
+        mla.kimi_preprocess = None
+        mla.g_proj = None
+        mla.fused_qkv_a_proj = object()
+        mla.o_proj = SimpleNamespace(bias=None, input_is_parallel=True)
+
+        attn = dsv2_mod.DeepseekV2MLAAttention.__new__(dsv2_mod.DeepseekV2MLAAttention)
+        attn.mla_attn = mla
+
+        moe_mlp = dsv2_mod.DeepseekV2MoE.__new__(dsv2_mod.DeepseekV2MoE)
+        t.nn.Module.__init__(moe_mlp)
+        moe_mlp.experts = runner_moe
+        moe_mlp.modules = lambda: [moe_mlp, runner_moe]  # type: ignore[method-assign]
+
+        class _DecoderLayer(t.nn.Module):
+            def __init__(self, idx: int, mlp_obj: Any):
+                super().__init__()
+                self.layer_idx = idx
+                self.self_attn = attn
+                self.mlp = mlp_obj
+
+            def named_modules(self, *a, **kw):
+                del a, kw
+                if hasattr(self.mlp, "experts"):
+                    return [
+                        ("", self),
+                        ("mlp", self.mlp),
+                        ("mlp.experts", self.mlp.experts),
+                        ("mlp.experts.routed_experts", self.mlp.experts.routed_experts),
+                    ]
+                return [("", self)]
+
+        dense_layer = _DecoderLayer(0, SimpleNamespace())
+        moe_layer = _DecoderLayer(1, moe_mlp)
+
+        backbone = dsv2_mod.DeepseekV2Model.__new__(dsv2_mod.DeepseekV2Model)
+        t.nn.Module.__init__(backbone)
+        backbone.layers = [dense_layer, moe_layer]
+        backbone.start_layer = 0
+        backbone.end_layer = 2
+        backbone.config = SimpleNamespace(llama_4_scaling=None)
+        mods = [backbone, dense_layer, moe_layer, moe_mlp, runner_moe]
+        backbone.modules = lambda: mods  # type: ignore[method-assign]
+        return backbone
+
+    token_buckets = [16, 32, 48, 64, 80, 96, 256, 512, 1024, 2048, 4096]
+    for act_mode, want_edge in (("w4a8", 511), ("w4a16", 2047)):
+        monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "1")
+        monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ACT_MODE", act_mode)
+        adapter._OPS.clear()
+        r_moe = h.make_runner(
+            "model.layers.1.mlp", "nvfp4", use_ep=True, ep_size=2, tp_size=4
+        )
+        backbone = _build_backbone(r_moe)
+        assert adapter.arm(backbone) == 1
+        assert pts.arm(backbone, token_buckets) is True
+        split = getattr(backbone, pts.TOKEN_SPLIT_ATTR)
+        assert split.first_layer == 1
+        assert split.ranks == N_RANKS
+        assert split.edge == want_edge
+        assert split.rank_attr == "_moe_tp_decode_nvfp4_rank"
+        assert (
+            split.rank_of(backbone.layers[1])
+            is r_moe.routed_experts._moe_tp_decode_nvfp4_rank
+        )
+        assert split.applies(want_edge + 1) is True
+        assert split.applies(want_edge) is False
+
+    # Refuses cleanly when FUSED_MOE_PREFILL_NVFP4_KERNEL=0.
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_KERNEL", "0")
+    adapter._OPS.clear()
+    r_moe_off = h.make_runner(
+        "model.layers.1.mlp", "nvfp4", use_ep=True, ep_size=2, tp_size=4
+    )
+    backbone_off = _build_backbone(r_moe_off)
+    assert adapter.arm(backbone_off) == 1
+    assert pts.arm(backbone_off, token_buckets) is False
+    assert getattr(backbone_off, pts.TOKEN_SPLIT_ATTR, None) is None

@@ -3076,12 +3076,22 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
+        from vllm_torchtpu.gdn_pool_layout import (
+            is_turboquant_kv_cache_dtype,
+        )
+
+        nope_tokens_per_row = (
+            2
+            if is_turboquant_kv_cache_dtype(self.vllm_config.cache_config.cache_dtype)
+            else 1
+        )
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
             per_layer_tags=_use_per_layer_pool_tags(),
             indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+            nope_tokens_per_row=nope_tokens_per_row,
         )
         rpm.verify_storage_binding(
             manifest=manifest,
@@ -3476,7 +3486,10 @@ class TPURaidenConnectorWorker:
 
     @staticmethod
     def _measure_raiden_glm_layout(
-        manifest: Any, page_tokens: int, indexer_seq_along_lane: bool = False
+        manifest: Any,
+        page_tokens: int,
+        indexer_seq_along_lane: bool = False,
+        nope_tokens_per_row: int = 1,
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
@@ -3490,6 +3503,7 @@ class TPURaidenConnectorWorker:
             page_tokens=page_tokens,
             hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
             indexer_seq_along_lane=indexer_seq_along_lane,
+            nope_tokens_per_row=nope_tokens_per_row,
         )
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
@@ -3529,11 +3543,23 @@ class TPURaidenConnectorWorker:
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
+            from vllm_torchtpu.gdn_pool_layout import (
+                is_turboquant_kv_cache_dtype,
+            )
+
             page_tokens = int(self.vllm_config.cache_config.block_size)
+            nope_tokens_per_row = (
+                2
+                if is_turboquant_kv_cache_dtype(
+                    self.vllm_config.cache_config.cache_dtype
+                )
+                else 1
+            )
             fingerprint, payload = self._measure_raiden_glm_layout(
                 manifest,
                 page_tokens,
                 indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+                nope_tokens_per_row=nope_tokens_per_row,
             )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():

@@ -937,6 +937,7 @@ def _write_phase(
     (rows_src,) = write_refs
     dst_vmem, dst_sem, write_sem = write_scratch
     num_rows = nope_cache_ref.shape[0]
+    nope_words = nope_cache_ref.shape[-1]
     # One rope token per row of the SparseCore rope view (ROPE_WORDS, or
     # PACKED_ROPE_WORDS under packed rope).
     rope_words = rope_cache_ref.shape[-1]
@@ -982,7 +983,9 @@ def _write_phase(
             write = jnp.logical_and(write, subcore == 0)
         row = jnp.clip(dst, 0, num_rows - 1)
         nope_cp = pltpu.make_async_copy(
-            rows_src.at[pl.ds(WRITE_NOPE_PART * num_tokens + token, 1)],
+            rows_src.at[
+                pl.ds(WRITE_NOPE_PART * num_tokens + token, 1), pl.ds(0, nope_words)
+            ],
             nope_cache_ref.at[pl.ds(row, 1)],
             write_sem.at[2 * (k % sets)],
         )
@@ -1025,7 +1028,7 @@ def pack_write_rows(
 ) -> jax.Array:
     """The write phase's single operand, u32[3 * Tp, 128] (see `_write_phase`).
 
-    `dst_rows` i32[T] (negative = skip), `nope_rows` u32[T, 128] and
+    `dst_rows` i32[T] (negative = skip), `nope_rows` u32[T, 64 or 128] and
     `rope_rows` u32[T, 32 or 128] (token in words [0, 32), rest zero), packed
     for the SparseCore cache (`kv_cache_utils.pack_tokens`). Under packed rope
     the token is 16 words: u32[T, 16 or 128], words [0, 16). Tokens are padded
@@ -1034,8 +1037,11 @@ def pack_write_rows(
     t = dst_rows.shape[0]
     if not 0 < t <= MAX_WRITE_TOKENS:
         raise ValueError(f"kv_write takes 1..{MAX_WRITE_TOKENS} tokens")
-    if nope_rows.shape != (t, 128) or nope_rows.dtype != jnp.uint32:
-        raise ValueError(f"nope_rows must be uint32[{t}, 128]")
+    nope_widths = ((t, 64), (t, 128))
+    if nope_rows.shape not in nope_widths or nope_rows.dtype != jnp.uint32:
+        raise ValueError(f"nope_rows must be uint32[{t}, 64 or 128]")
+    if nope_rows.shape[1] != 128:
+        nope_rows = jnp.pad(nope_rows, ((0, 0), (0, 128 - nope_rows.shape[1])))
     rope_widths = ((t, PACKED_ROPE_WORDS), (t, ROPE_WORDS), (t, 128))
     if rope_rows.shape not in rope_widths or rope_rows.dtype != jnp.uint32:
         raise ValueError(f"rope_rows must be uint32[{t}, 16, 32 or 128]")
@@ -1213,6 +1219,11 @@ def dsa_gather_native_sc(
     """
     if nope_words not in (64, 128):
         raise ValueError(f"nope_words must be 64 or 128, got {nope_words}")
+    if packed_out and nope_words != 128:
+        raise ValueError(
+            "packed_out drops RoPE bytes 64..127 and cannot be used with "
+            "TurboQuant narrow NoPE (which stores the bf16 norm at bytes 64..65)"
+        )
     if wait_mode not in ("overlap_rope", "before_rope"):
         raise ValueError(f"unknown {wait_mode=}")
     if nope_cache.dtype != jnp.uint32 or nope_cache.shape[-1] != 128:

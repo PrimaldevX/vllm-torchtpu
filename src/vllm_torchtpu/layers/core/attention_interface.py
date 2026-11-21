@@ -1185,8 +1185,8 @@ def _pack_lane_dense(values: jax.Array, token_bytes: int) -> jax.Array:
     cache word). Built from lane slices of the 1-byte values, so XLA emits one
     lane-dense fusion; `pack_tokens`' [T, 4, band] reshape costs ~0.6 us of
     relayout per layer at decode sizes. Rows narrower than 128 words (rope:
-    32, or 16 under packed rope) are zero-padded to 128 lanes; the gather
-    writes only the token's words.
+    32, or 16 under packed rope; TurboQuant nope: 64) are zero-padded to 128
+    lanes; the gather writes only the token's words.
     """
     u8 = jax.lax.bitcast_convert_type(values, jnp.uint8)
     band = token_bytes // kv_cache_utils.WORD_BYTES
@@ -1194,7 +1194,10 @@ def _pack_lane_dense(values: jax.Array, token_bytes: int) -> jax.Array:
     for b in range(kv_cache_utils.WORD_BYTES):
         if b * band >= u8.shape[-1]:
             break
-        part = u8[:, b * band : (b + 1) * band].astype(jnp.uint32) << (8 * b)
+        part = u8[:, b * band : (b + 1) * band]
+        if part.shape[-1] < band:
+            part = jnp.pad(part, ((0, 0), (0, band - part.shape[-1])))
+        part = part.astype(jnp.uint32) << (8 * b)
         words = part if words is None else words | part
     assert words is not None
     if words.shape[-1] < 128:
@@ -1211,8 +1214,8 @@ def kv_write_in_gather_supported(
     """Whether TPU_MLA_KV_WRITE_IN_GATHER can take this step's caches and size.
 
     A capped gather must run (SparseCore caches, a top-k wider than
-    TPU_DCP_MLA_TOPK_CAP), a nope token must be one 128-word row and a rope
-    token one 32-word SparseCore row (16 words under packed rope), and the
+    TPU_DCP_MLA_TOPK_CAP), a nope token must be a 64- or 128-word row and a
+    rope token one 32-word SparseCore row (16 words under packed rope), and the
     step at most TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS tokens (32 by default:
     the fused-prep decode buckets, two subcore rounds) and never more than
     `native_sc_gather.MAX_WRITE_TOKENS` (four rounds). Whether one gather
@@ -1233,7 +1236,7 @@ def kv_write_in_gather_supported(
         and topk > topk_cap
         and nope_spec.layout is kv_cache_utils.KVCacheLayout.SPARSECORE
         and rope_spec.layout is kv_cache_utils.KVCacheLayout.SPARSECORE
-        and nope_spec.token_bytes // kv_cache_utils.WORD_BYTES == 128
+        and nope_spec.token_bytes // kv_cache_utils.WORD_BYTES in (64, 128)
         and nope_spec.shape[-1] == 128
         and rope_spec.token_bytes // kv_cache_utils.WORD_BYTES == rope_words
         and rope_spec.shape[-1] % rope_words == 0
@@ -1334,6 +1337,8 @@ def sparse_mla_attention_dcp(
     dcp_lane_ids: jax.Array | None = None,
     fused_merge: bool = False,
     merge_pieces: bool = True,
+    tq_tables: tq.TQTables | None = None,
+    tq_prerotated: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
@@ -1384,6 +1389,12 @@ def sparse_mla_attention_dcp(
       merge_pieces: TPU_DCP_MLA_MERGE_PIECES may split the output into the
         merge's chunks. False for a caller that reads it whole: joining the
         pieces is a copy.
+      tq_tables: TurboQuant latent tables (`tq.make_mla_latent_tables`). When
+        set, `kv_c_normed` arrives unquantized and is stored as 4-bit codes
+        (`nope_spec` 256 B/token, norm in the RoPE row's padding); `k_pe` is
+        still fp8.
+      tq_prerotated: Whether `ql_nope` has already been rotated by `W_UK_T @ H`
+        and the caller's `H @ W_UV` absorbs the output unrotation.
 
     TPU_MLA_KV_WRITE_IN_GATHER: on buckets one capped gather serves
     (`one_capped_gather`: fused-prep decode buckets, and one-chunk live-group
@@ -1433,6 +1444,9 @@ def sparse_mla_attention_dcp(
         f"rope head dimension to be {lane_bytes // 2}, got {lkv_dim}+"
         f"{rope_dim}"
     )
+    use_tq = tq_tables is not None
+    if send_layout and use_tq and not tq_prerotated:
+        raise ValueError("send_layout with TurboQuant requires tq_prerotated=True")
 
     replicated_3d = P(None, None, None)
     in_specs = (
@@ -1511,6 +1525,12 @@ def sparse_mla_attention_dcp(
         request_distribution_,
         *extra_,
     ):
+        if tq_tables is not None:
+            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(
+                kv_c_normed, k_pe, tq_tables
+            )
+            if not tq_prerotated:
+                ql_nope = _tq_rotate(ql_nope, tq_tables)
         # Trailing operands, in order: the q rope table (TPU_MLA_DECODE_PROLOGUE),
         # then this shard's DCP rank (TPU_DCP_RANK_OPERAND), then its lane
         # (TPU_MLA_FUSED_SMALL_A2A).
@@ -1753,12 +1773,14 @@ def sparse_mla_attention_dcp(
                 else 0
             ),
             out_pieces_order=envs.TPU_DCP_MLA_PIECE_ORDER,
+            turboquant=use_tq,
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
             **(
                 {"packed_gather": True}
                 if envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE
+                and not use_tq
                 and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
                 and topk_idx.shape[0]
                 > envs.bucket_gate_edge(
@@ -1768,7 +1790,9 @@ def sparse_mla_attention_dcp(
             ),
             **(
                 {"gather_window_cache": True}
-                if envs.TPU_PREFILL_GATHER_WINDOW_CACHE and not decode_bucket
+                if envs.TPU_PREFILL_GATHER_WINDOW_CACHE
+                and not decode_bucket
+                and not use_tq
                 else {}
             ),
         )
@@ -1832,7 +1856,10 @@ def sparse_mla_attention_dcp(
             assert owns is not None
             lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
-        return (kv_cache_nope, kv_cache_rope, output[..., : ql_nope.shape[-1]], lse)
+        output = output[..., : ql_nope.shape[-1]]
+        if tq_tables is not None and not tq_prerotated:
+            output = _tq_rotate(output, tq_tables)
+        return (kv_cache_nope, kv_cache_rope, output, lse)
 
     rank_args = () if dcp_rank_ids is None else (dcp_rank_ids,)
     if rank_args:

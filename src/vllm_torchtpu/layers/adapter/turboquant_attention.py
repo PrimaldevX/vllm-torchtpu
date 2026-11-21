@@ -395,7 +395,24 @@ def check_turboquant_config(vllm_config: VllmConfig) -> None:
     if parallel.prefill_context_parallel_size > 1:
         raise NotImplementedError("TurboQuant KV cache does not support PCP.")
     if getattr(parallel, "decode_context_parallel_size", 1) > 1:
-        raise NotImplementedError("TurboQuant KV cache does not support DCP.")
+        if model_config is None or not model_config.use_mla:
+            raise NotImplementedError("TurboQuant KV cache does not support DCP.")
+        interleave = getattr(parallel, "cp_kv_cache_interleave_size", 1)
+        if interleave < 4 or interleave % 4 != 0:
+            raise ValueError(
+                "TurboQuant sparse MLA with DCP requires "
+                "cp_kv_cache_interleave_size to be a positive multiple of 4, "
+                f"got {interleave}."
+            )
+        if (
+            cache_config.user_specified_block_size
+            and cache_config.block_size % interleave != 0
+        ):
+            raise ValueError(
+                "TurboQuant sparse MLA with DCP requires block_size "
+                f"({cache_config.block_size}) to be divisible by "
+                f"cp_kv_cache_interleave_size ({interleave})."
+            )
 
     if cache_config.kv_cache_dtype_skip_layers:
         logger.warning(

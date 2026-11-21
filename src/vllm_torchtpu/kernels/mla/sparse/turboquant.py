@@ -33,36 +33,50 @@ TQ_NOPE_WORDS = tq.MLA_TQ_NOPE_BYTES // kv_cache_utils.WORD_BYTES
 TQ_UNROLL = 2
 
 
-def unpack_tq_nope(bkv_nope_ref: Any, bkv_sz: int) -> tuple[jax.Array, jax.Array]:
-    """Unpacks 4-bit NoPE codes in VMEM into `(lo, hi)` `fp8[bkv_sz, 256]` planes."""
+def unpack_tq_nope(
+    bkv_nope_ref: Any, bkv_sz: int, *, slice_sz: int | None = None
+) -> tuple[jax.Array, jax.Array]:
+    """Unpacks 4-bit NoPE codes in VMEM into `(lo, hi)` `fp8[sz, 256]` planes."""
+    sz = bkv_sz if slice_sz is None else slice_sz
     half = tq.MLA_TQ_NOPE_BYTES
-    fp8_lo, fp8_hi = tq.unpack_mla_fp8_nibbles_u32(bkv_nope_ref[...])
+    raw = (
+        bkv_nope_ref[...]
+        if sz == bkv_sz
+        else bkv_nope_ref.at[pl.ds(0, sz // 2), :][...]
+    )
+    fp8_lo, fp8_hi = tq.unpack_mla_fp8_nibbles_u32(raw)
     return (
-        pltpu.bitcast(fp8_lo, jnp.float8_e4m3fn).reshape(bkv_sz, half),
-        pltpu.bitcast(fp8_hi, jnp.float8_e4m3fn).reshape(bkv_sz, half),
+        pltpu.bitcast(fp8_lo, jnp.float8_e4m3fn).reshape(sz, half),
+        pltpu.bitcast(fp8_hi, jnp.float8_e4m3fn).reshape(sz, half),
     )
 
 
 def unpack_tq_rope_and_norm(
-    bkv_rope_ref: Any, bkv_sz: int
+    bkv_rope_ref: Any, bkv_sz: int, *, slice_sz: int | None = None
 ) -> tuple[jax.Array, jax.Array]:
-    """Extracts `fp8[bkv_sz, 128]` RoPE and `f32[bkv_sz, 1]` norm from a RoPE tile."""
-    rope_i32 = pltpu.bitcast(bkv_rope_ref[...], jnp.int32)
+    """Extracts `fp8[sz, 128]` RoPE and `f32[sz, 1]` norm from a RoPE tile."""
+    sz = bkv_sz if slice_sz is None else slice_sz
+    raw = (
+        bkv_rope_ref[...]
+        if sz == bkv_sz
+        else bkv_rope_ref.at[pl.ds(0, sz // 4), :][...]
+    )
+    rope_i32 = pltpu.bitcast(raw, jnp.int32)
     off = tq.MLA_TQ_NORM_BYTE_OFFSET
     lane_i32 = lax.broadcasted_iota(jnp.int32, rope_i32.shape, 1)
     lo_i32 = jnp.sum(jnp.where(lane_i32 == off, rope_i32, 0), axis=1, keepdims=True)
     hi_i32 = jnp.sum(jnp.where(lane_i32 == off + 1, rope_i32, 0), axis=1, keepdims=True)
     lo_u8 = pltpu.bitcast(jnp.broadcast_to(lo_i32, rope_i32.shape), jnp.uint8).reshape(
-        bkv_sz, 128
+        sz, 128
     )
     hi_u8 = pltpu.bitcast(jnp.broadcast_to(hi_i32, rope_i32.shape), jnp.uint8).reshape(
-        bkv_sz, 128
+        sz, 128
     )
     norm_col = tq._bf16_u16_to_f32_vreg(
         lo_u8.astype(jnp.uint32), hi_u8.astype(jnp.uint32)
     )[:, :1]
     rope_pe_i32 = jnp.where(lane_i32 < off, rope_i32, 0)
-    rope = pltpu.bitcast(rope_pe_i32, jnp.float8_e4m3fn).reshape(bkv_sz, 128)
+    rope = pltpu.bitcast(rope_pe_i32, jnp.float8_e4m3fn).reshape(sz, 128)
     return rope, norm_col
 
 
@@ -74,10 +88,11 @@ def unpack_tq_bkv(
     bkv_sz: int,
     rope_scale: float,
     head_dim: int,
+    slice_sz: int | None = None,
 ) -> jax.Array:
-    """Materializes a concatenated `bf16[bkv_sz, head_dim]` KV tile (overflow fixup)."""
-    k_lo, k_hi = unpack_tq_nope(bkv_nope_ref, bkv_sz)
-    rope, norm_col = unpack_tq_rope_and_norm(bkv_rope_ref, bkv_sz)
+    """Materializes a concatenated `bf16[sz, head_dim]` KV tile (overflow fixup)."""
+    k_lo, k_hi = unpack_tq_nope(bkv_nope_ref, bkv_sz, slice_sz=slice_sz)
+    rope, norm_col = unpack_tq_rope_and_norm(bkv_rope_ref, bkv_sz, slice_sz=slice_sz)
     kv_len = get_kv_len()
     k_row = lax.broadcasted_iota(jnp.int32, norm_col.shape, 0)
     norm_col = jnp.where(k_row < kv_len, norm_col, 0.0)
@@ -108,15 +123,16 @@ def tq_split_entry(
     sm_scale: float,
     q_dtype: jnp.dtype,
     o_dim: int,
+    slice_sz: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """TurboQuant attention for one query token without K/V concats.
 
-    The 512-dim latent arrives as two `[bkv_sz, 256]` nibble planes (codes
+    The 512-dim latent arrives as two `[sz, 256]` nibble planes (codes
     `0..255` and `256..511`); scores are the sum of three partial FP8 matmuls
     (lo, hi, rope) and the value product skips the rope tail entirely.
     """
-    rope, norm_col = unpack_tq_rope_and_norm(bkv_rope_ref, bkv_sz)
-    k_lo, k_hi = unpack_tq_nope(bkv_nope_ref, bkv_sz)
+    rope, norm_col = unpack_tq_rope_and_norm(bkv_rope_ref, bkv_sz, slice_sz=slice_sz)
+    k_lo, k_hi = unpack_tq_nope(bkv_nope_ref, bkv_sz, slice_sz=slice_sz)
     half = k_lo.shape[1]
 
     def mm(a, b):
@@ -172,6 +188,9 @@ def run_tq_batch(
     sm_scale: float,
     q_dtype: jnp.dtype,
     o_dim: int,
+    rows: int | None = None,
+    store_out: Callable[[jax.Array, jax.Array, jax.Array], None] | None = None,
+    load_q_pe: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> None:
     """Runs `tq_split_entry` across `batch_size` query tokens with bounded unroll."""
 
@@ -179,16 +198,19 @@ def run_tq_batch(
         kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
         if split_q:
             q_nope = bq_x2_ref.at[bi_sem_idx, batch_idx][...]
-            assert bq_pe_x2_ref is not None
-            q_pe_raw = bq_pe_x2_ref.at[bi_sem_idx, batch_idx][...]
-            q_pe_128 = (
-                jnp.pad(
-                    q_pe_raw,
-                    ((0, 0), (0, 128 - q_pe_raw.shape[-1])),
+            if load_q_pe is not None:
+                q_pe_128 = load_q_pe(bi_sem_idx, batch_idx)
+            else:
+                assert bq_pe_x2_ref is not None
+                q_pe_raw = bq_pe_x2_ref.at[bi_sem_idx, batch_idx][...]
+                q_pe_128 = (
+                    jnp.pad(
+                        q_pe_raw,
+                        ((0, 0), (0, 128 - q_pe_raw.shape[-1])),
+                    )
+                    if q_pe_raw.shape[-1] < 128
+                    else q_pe_raw[:, :128]
                 )
-                if q_pe_raw.shape[-1] < 128
-                else q_pe_raw[:, :128]
-            )
         else:
             bq = load_bq(bi_sem_idx, batch_idx)
             q_nope = bq[:, :512]
@@ -204,8 +226,12 @@ def run_tq_batch(
             sm_scale=sm_scale,
             q_dtype=q_dtype,
             o_dim=o_dim,
+            slice_sz=rows,
         )
-        bo_x2_ref.at[bo_sem_idx, batch_idx][...] = out
+        if store_out is not None:
+            store_out(bo_sem_idx, batch_idx, out)
+        else:
+            bo_x2_ref.at[bo_sem_idx, batch_idx][...] = out
         write_blse(batch_idx, m, l_sum)
         return carry
 

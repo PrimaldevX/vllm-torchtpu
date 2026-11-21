@@ -2562,8 +2562,13 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         assert mesh is not None
 
         k_scale = None
-        if layer.kv_cache_quantized_dtype is not None:
+        if layer.kv_cache_quantized_dtype is not None or self._is_turboquant(layer):
             _, k_scale, _ = self._get_kv_scales(layer)
+            if k_scale is not None:
+                k_scale = float(k_scale)
+        tq_tables = (
+            turboquant.make_mla_latent_tables() if self._is_turboquant(layer) else None
+        )
         # TPU_DCP_RANK_OPERAND: this rank's DCP index as a sharded i32 operand
         # (built here, outside Dynamo) instead of the iota all_to_all.
         rank_tensor = dcp_rank_operand() if envs.TPU_DCP_RANK_OPERAND else None
@@ -2596,6 +2601,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             lane_ids: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             nope_spec, rope_spec = layer.mla_kv_spec
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
             # pyrefly: ignore[bad-return]
             return sparse_mla_attention_dcp(
                 ql_nope,
@@ -2625,6 +2631,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 # TPU_DCP_MLA_OPROJ_ALL_REDUCE reads the partial whole on every
                 # bucket the pieces would serve (and the drafter never chunks).
                 merge_pieces=getattr(layer, "W_O_dcp_qrep", None) is None,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
             )
 
         # The torch op schema is inferred from the signature: no varargs or
@@ -2796,6 +2804,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         op_name = (
             f"pallas::sparse_mla_attention_dcp_{layer.layer_name.replace('.', '_')}"
         )
+        if tq_tables is not None:
+            op_name += "_tq"
         if q_rope:
             op_name += "_qrope"
         if rank_tensor is not None:

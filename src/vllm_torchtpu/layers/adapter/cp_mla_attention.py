@@ -323,7 +323,7 @@ def merge_lse_partials_scatter_heads_vspace(
 # The log-sum-exp reduce-scatter ops over the DCP mesh (TPU_DCP_MERGE_LSE_RS),
 # keyed by whether W_UV has a scale; built at model build
 # (`prebuild_lse_reduce_scatter`), never inside a trace. Empty when the switch
-# is off or the mesh is not a 2x2x2 slice of 2-core chips.
+# is off or the mesh is not a 2x2x2 or 2x2x1 slice of 2-core chips.
 _LSE_RS_OPS: dict = {}
 _LSE_RS_WORLD = 0
 # Attention outputs each op takes; a bucket of fewer chunks repeats its last.
@@ -350,7 +350,9 @@ def lse_rs_applies(
         and chunks <= _LSE_RS_O_PARTS
         and num_tokens % chunks == 0
         and (num_tokens // chunks) % lse_reduce_scatter.CHUNK_TOKENS == 0
-        and lse_reduce_scatter.chunks_supports(num_tokens, heads, latent, vdim, w_bytes)
+        and lse_reduce_scatter.chunks_supports(
+            num_tokens, heads, latent, vdim, w_bytes, cores=_LSE_RS_WORLD
+        )
     )
 
 
@@ -383,8 +385,8 @@ def prebuild_lse_reduce_scatter(world: int) -> None:
     """Build (register) the log-sum-exp reduce-scatter ops for a DCP group of
     `world` ranks at model build, not inside a trace (TPU_DCP_MERGE_LSE_RS).
     Collective: every rank reports its chip place. Leaves them unbuilt, with
-    the reason logged, when the DCP mesh is not a 2x2x2 slice of 2-core chips
-    with one lane."""
+    the reason logged, when the DCP mesh is not a 2x2x2 or 2x2x1 slice of
+    2-core chips with one lane."""
     global _DCP_RANK, _LSE_RS_WORLD
     if _LSE_RS_WORLD:
         return

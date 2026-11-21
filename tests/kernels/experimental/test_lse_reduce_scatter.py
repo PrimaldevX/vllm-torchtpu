@@ -35,7 +35,7 @@ ULPS = 6
 def merge():
     """(kernel result [cores, H / 16, t, V], projections [cores, H, t, V],
     log-sum-exps [cores, H, t]) in float64."""
-    if jax.device_count() < RANKS:
+    if jax.device_count() != RANKS:
         pytest.skip("requires 16 devices; CPU virtual devices are sufficient")
     t = CHUNK * CHUNKS
     rng = np.random.default_rng(0)
@@ -108,14 +108,93 @@ def merge():
     )
 
 
-def _elements_off(got, proj, weights):
+@pytest.fixture(scope="module")
+def merge8():
+    """8-core (2x2x1) counterpart of `merge` with race detection enabled across
+    3 chunks (exercising the 2-stage buffer rotation and `free` semaphore)."""
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+
+    ranks = 8
+    chunk = 128
+    if jax.device_count() != ranks:
+        pytest.skip("requires 8 devices; CPU virtual devices are sufficient")
+    t = chunk * CHUNKS
+    rng = np.random.default_rng(8)
+    o = jnp.asarray(rng.standard_normal((ranks, t, H, C)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((H, C, V)) * 0.1, jnp.float8_e4m3fn)
+    scale = jnp.asarray(rng.random((H, V)) + 0.5, jnp.float32)
+    lse = (rng.standard_normal((ranks, t, H)) * 3 + 20).astype(np.float32)
+    lse[rng.random((ranks, t, H)) < 0.15] = -np.inf
+    lse[:, :5] = -np.inf
+    o = o.at[:, :5].set(jnp.nan)
+
+    cores = [((x, y, 0), k) for x in range(2) for y in range(2) for k in range(2)]
+    order = rng.permutation(ranks)
+    table = jnp.asarray(
+        rotated_collectives.peer_table([cores[i] for i in order], "reduce_scatter")
+    )
+    mesh = Mesh(np.asarray(jax.devices()[:ranks]).reshape(1, ranks), ("lane", "dcp"))
+    spec = P("dcp")
+
+    def body(x, lse_, rank):
+        parts = [x[0][c * chunk : (c + 1) * chunk] for c in range(CHUNKS)]
+        parts += parts[-1:] * (O_PARTS - CHUNKS)
+        return lrs.lse_matmul_reduce_scatter_chunks(
+            tuple(parts),
+            w,
+            scale,
+            lse_[0],
+            rank,
+            table,
+            axis="dcp",
+            other_ids={"lane": 0},
+            chunk_tokens=chunk,
+            interpret=pltpu.InterpretParams(detect_races=True),
+        )[None]
+
+    def put(a):
+        return jax.device_put(a, NamedSharding(mesh, spec))
+
+    run = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh, in_specs=(spec,) * 3, out_specs=spec, check_vma=False
+        )
+    )
+    pltpu.reset_tpu_interpret_mode_state()
+    got = jax.block_until_ready(
+        run(
+            put(o),
+            put(jnp.asarray(lse)),
+            put(jnp.arange(ranks, dtype=jnp.int32).reshape(ranks, 1)),
+        )
+    )
+    assert not interpret_pallas_call.races.races_found
+
+    proj = (
+        jnp.einsum(
+            "nthc,hcv->nhtv",
+            o.astype(jnp.float32),
+            w.astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        * scale[None, :, None, :]
+    )
+    proj = np.asarray(proj.astype(jnp.bfloat16).astype(jnp.float32), np.float64)
+    return (
+        np.asarray(got).astype(np.float64),
+        proj,
+        np.transpose(lse, (0, 2, 1)).astype(np.float64),
+    )
+
+
+def _elements_off(got, proj, weights, ranks=RANKS):
     """Elements of `got` more than ULPS bf16 ulps of the largest live term
     away from the `weights` merge of `proj`, over every core's head block."""
     terms = np.where(weights[..., None] > 0, proj, 0.0)
     want = (terms * weights[..., None]).sum(axis=0)
-    hb = H // RANKS
+    hb = H // ranks
     off = 0
-    for core in range(RANKS):
+    for core in range(ranks):
         heads = slice(core * hb, (core + 1) * hb)
         err = np.abs(got[core] - want[heads]) / (
             np.abs(terms[:, heads]).max(axis=0) + 1e-30
@@ -144,22 +223,38 @@ def test_the_comparison_sees_the_merge_weights(merge):
     assert _elements_off(got, proj, equal) > 0
 
 
-@pytest.mark.parametrize("tokens", [1024, 2048])
+@pytest.mark.multichip
+def test_8core_result_is_the_softmax_merge_of_the_projections(merge8):
+    got, proj, lse = merge8
+    assert _elements_off(got, proj, _softmax_weights(lse), ranks=8) == 0
+
+
+@pytest.mark.multichip
+def test_8core_comparison_sees_the_merge_weights(merge8):
+    got, proj, lse = merge8
+    equal = np.where(np.isfinite(lse), 1.0, 0.0) / 8
+    assert _elements_off(got, proj, equal, ranks=8) > 0
+
+
+@pytest.mark.parametrize("cores", [8, 16])
+@pytest.mark.parametrize("tokens", [512, 1024, 2048])
 @pytest.mark.parametrize("w_bytes", [1, 2])
-def test_takes_the_served_buckets(tokens, w_bytes):
-    assert lrs.chunks_supports(tokens, 64, 512, 256, w_bytes)
+def test_takes_the_served_buckets(cores, tokens, w_bytes):
+    assert lrs.chunks_supports(tokens, 64, 512, 256, w_bytes, cores=cores)
 
 
 @pytest.mark.parametrize(
-    "tokens, heads",
+    "tokens, heads, cores",
     [
-        (1000, 64),  # not whole 256-row chunks
-        (1024, 48),  # 3 head blocks per 16-head group do not pair up
-        (1024, 32),  # 2-head blocks leave 192-row parts, not whole 128-row tiles
+        (1000, 64, 16),  # not whole 256-row chunks
+        (1024, 48, 16),  # 3 head blocks per 16-head group do not pair up
+        (1024, 32, 16),  # 2-head blocks leave 192-row parts, not whole 128-row tiles
+        (1000, 64, 8),  # not whole 256-row chunks on 8 cores
+        (1024, 48, 8),  # 6-head blocks do not divide 16-head groups on 8 cores
     ],
 )
-def test_refuses_chunks_without_whole_head_block_tiles(tokens, heads):
-    assert not lrs.chunks_supports(tokens, heads, 512, 256)
+def test_refuses_chunks_without_whole_head_block_tiles(tokens, heads, cores):
+    assert not lrs.chunks_supports(tokens, heads, 512, 256, cores=cores)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float16])

@@ -359,9 +359,9 @@ def test_row_paired_lse_gather_compiles_with_a_symbolic_row_count():
         torch.testing.assert_close(compiled(lse), gather(lse))
 
 
-def _built_lse_reduce_scatter(monkeypatch, op, cap):
+def _built_lse_reduce_scatter(monkeypatch, op, cap, world=16):
     monkeypatch.setattr(cp_mla, "_LSE_RS_OPS", {False: op, True: op})
-    monkeypatch.setattr(cp_mla, "_LSE_RS_WORLD", 16)
+    monkeypatch.setattr(cp_mla, "_LSE_RS_WORLD", world)
     monkeypatch.setattr(cp_mla, "_DCP_RANK", torch.zeros(1, dtype=torch.int32))
     monkeypatch.setattr(
         cp_mla.envs, "TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", cap, raising=False
@@ -369,9 +369,11 @@ def _built_lse_reduce_scatter(monkeypatch, op, cap):
     monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_RS_BF16", 1, raising=False)
 
 
+@pytest.mark.parametrize("world", [8, 16])
 @pytest.mark.parametrize(
     "tokens, chunks, cap, applies",
     [
+        (512, 2, 2048, True),
         (1024, 2, 2048, True),
         (2048, 2, 2048, True),
         (4096, 8, 2048, False),  # over the cap
@@ -380,9 +382,9 @@ def _built_lse_reduce_scatter(monkeypatch, op, cap):
     ],
 )
 def test_lse_reduce_scatter_takes_buckets_up_to_the_cap(
-    monkeypatch, tokens, chunks, cap, applies
+    monkeypatch, world, tokens, chunks, cap, applies
 ):
-    _built_lse_reduce_scatter(monkeypatch, None, cap)
+    _built_lse_reduce_scatter(monkeypatch, None, cap, world=world)
     assert cp_mla.lse_rs_applies(tokens, chunks, 64, 512, 256, 2) is applies
 
 

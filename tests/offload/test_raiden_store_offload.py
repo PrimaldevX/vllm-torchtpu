@@ -639,6 +639,28 @@ class TestEvictionEvents(unittest.TestCase):
         self.assertEqual(manager.take_events(), [])
         manager.shutdown()
 
+    def test_shutdown_tolerates_non_optional_eviction_callback_binding(self):
+        # pybind11 bindings typed as non-optional std::function<void(...)>
+        # reject None with TypeError; shutdown must fall back to a stateless
+        # no-op callback so manager teardown succeeds and late evictions drop.
+        class _StrictCallableStore(FakeKVCacheStore):
+            def set_eviction_callback(self, callback) -> None:
+                if callback is None:
+                    raise TypeError(
+                        "set_eviction_callback(): incompatible function arguments"
+                    )
+                super().set_eviction_callback(callback)
+
+        store = _StrictCallableStore()
+        manager = make_manager(store, device_block_size_factor=4)
+        key = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
+        sh = manager._sub_hashes(key)
+        manager.shutdown()
+        self.assertTrue(callable(store.eviction_callback))
+        self.assertIsNot(store.eviction_callback, manager._on_eviction)
+        store.simulate_evict(sh)
+        self.assertEqual(manager.take_events(), [])
+
 
 class TestLookup(unittest.TestCase):
     def setUp(self):

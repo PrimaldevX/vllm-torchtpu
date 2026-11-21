@@ -28,7 +28,6 @@ from vllm_torchtpu.kernels.experimental.small_collectives import (
 )
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
-from vllm_torchtpu.kernels.mla.sparse import turboquant as sparse_tq
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
@@ -46,7 +45,12 @@ def _nope_words_and_packing(
     """`(nope_words, nope_tokens_per_row)` for a SparseCore/TensorCore NoPE row."""
     if turboquant and not sparsecore_layout:
         raise NotImplementedError("TurboQuant sparse MLA needs the sparsecore layout")
-    words = sparse_tq.TQ_NOPE_WORDS if turboquant else NOPE_WORDS_DEFAULT
+    if turboquant:
+        from vllm_torchtpu.kernels.mla.sparse import turboquant as sparse_tq
+
+        words = sparse_tq.TQ_NOPE_WORDS
+    else:
+        words = NOPE_WORDS_DEFAULT
     return words, NOPE_WORDS_DEFAULT // words
 
 
@@ -3222,6 +3226,8 @@ def _attention_kernel(
 
     def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len, slice_sz=bkv_sz):
         if turboquant:
+            from vllm_torchtpu.kernels.mla.sparse import turboquant as sparse_tq
+
             return sparse_tq.unpack_tq_bkv(
                 bkv_nope_ref,
                 bkv_rope_ref,
@@ -3609,6 +3615,8 @@ def _attention_kernel(
 
         def run_steps(rows=None, levers=()):
             if turboquant:
+                from vllm_torchtpu.kernels.mla.sparse import turboquant as sparse_tq
+
                 sparse_tq.run_tq_batch(
                     batch_size=batch_size,
                     batch_start_seq_idx=batch_start_seq_idx,

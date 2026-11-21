@@ -922,7 +922,12 @@ class RaidenOffloadingManager(OffloadingManager):
         # Unregister first: the callback runs on a Raiden-owned thread and
         # must not fire into a half-torn-down manager while jobs drain.
         if self._supports_eviction_callback:
-            self._store.set_eviction_callback(None)
+            try:
+                self._store.set_eviction_callback(None)
+            except TypeError:
+                # pybind11 bindings typed as non-optional std::function reject
+                # None; replace with a stateless no-op to detach self.
+                self._store.set_eviction_callback(lambda _evicted: None)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
 

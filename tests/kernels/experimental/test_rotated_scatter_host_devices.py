@@ -48,15 +48,39 @@ GROUPS = (
         2,
     ),
 )
+GROUPS_8 = (
+    (
+        (f"{MOE}::test_ep_rotated_gather_and_scatter_match_xla_on_8_devices",),
+        1,
+    ),
+    (
+        (
+            f"{SPLIT}::test_8core_rotated_scatter_gather_and_fused_oproj_match_xla",
+            f"{SPLIT}::test_8core_quantized_gather_absorb_fn_lowers_without_partition_id",
+        ),
+        5,
+    ),
+    (
+        (f"{SPLIT}::test_8core_quantized_gather_absorb_fn_modes",),
+        4,
+    ),
+    (
+        (
+            f"{LSE}::test_8core_result_is_the_softmax_merge_of_the_projections",
+            f"{LSE}::test_8core_comparison_sees_the_merge_weights",
+        ),
+        2,
+    ),
+)
 TIMEOUT_SECONDS = 1500
 
 
-def _start(ids):
+def _start(ids, devices=16):
     flags = os.environ.get("XLA_FLAGS", "")
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
-        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count=16",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={devices}",
     )
     return subprocess.Popen(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
@@ -70,9 +94,8 @@ def _start(ids):
     )
 
 
-@pytest.mark.timeout(TIMEOUT_SECONDS + 60)
-def test_rotated_scatter_cases_pass_on_16_host_devices():
-    processes = [_start(ids) for ids, _ in GROUPS]
+def _run_groups(groups, devices):
+    processes = [_start(ids, devices=devices) for ids, _ in groups]
     try:
         outputs = [p.communicate(timeout=TIMEOUT_SECONDS)[0] for p in processes]
     finally:
@@ -80,7 +103,17 @@ def test_rotated_scatter_cases_pass_on_16_host_devices():
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
-    for (_, passed), process, output in zip(GROUPS, processes, outputs):
+    for (_, passed), process, output in zip(groups, processes, outputs):
         summary = output.strip().splitlines()[-1] if output.strip() else ""
         assert process.returncode == 0, output[-5000:]
         assert f"{passed} passed" in summary and "skipped" not in summary, summary
+
+
+@pytest.mark.timeout(TIMEOUT_SECONDS + 60)
+def test_rotated_scatter_cases_pass_on_8_host_devices():
+    _run_groups(GROUPS_8, devices=8)
+
+
+@pytest.mark.timeout(TIMEOUT_SECONDS + 60)
+def test_rotated_scatter_cases_pass_on_16_host_devices():
+    _run_groups(GROUPS, devices=16)

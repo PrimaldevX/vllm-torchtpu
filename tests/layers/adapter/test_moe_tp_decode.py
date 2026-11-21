@@ -1504,9 +1504,8 @@ def test_ep_rotated_gather_and_scatter_match_xla_on_8_devices():
     )
 
     devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
-    if len(devices) < 8:
-        pytest.skip("needs 8 CPU devices")
-    devices = devices[:8]
+    if len(devices) != 8:
+        pytest.skip("needs exactly 8 CPU devices")
     mesh = Mesh(np.asarray(devices), ("d",))
     sharding = NamedSharding(mesh, P("d"))
 

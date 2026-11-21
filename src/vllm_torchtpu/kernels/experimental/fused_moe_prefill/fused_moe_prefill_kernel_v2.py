@@ -1675,16 +1675,27 @@ def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None):
     return lax.psum_scatter(y, axis_name, scatter_dimension=0, tiled=True)
 
 
+def _table_cores(table) -> int:
+    size = int(jnp.asarray(table).size)
+    if size % rotated_collectives.TABLE_WIDTH:
+        return 0
+    cores = size // rotated_collectives.TABLE_WIDTH
+    return cores if cores in rotated_collectives.SUPPORTED_CORES else 0
+
+
 def rotated_scatter_rows(x, rank, table, axis_name):
     """`scatter_rows` of x [tokens, h] bf16 as one rotated_collectives
     reduce-scatter per combine chunk on the TensorCore, with `table`
     (peer_table "reduce_scatter") and `rank` (this core's mesh index, int32
     [1]); the same bf16 terms, added in another order. Another dtype, or a
     chunk shape the kernel does not take, keeps scatter_rows."""
-    cores = rotated_collectives.cores_of_table(table)
+    cores = _table_cores(table)
     chunk = x.shape[0] // token_chunks(x.shape[0])
-    if x.dtype != jnp.bfloat16 or not rotated_collectives.reduce_scatter_supports(
-        chunk, x.shape[1], cores=cores
+    kw = {"cores": cores} if cores and cores != rotated_collectives.CORES else {}
+    if (
+        x.dtype != jnp.bfloat16
+        or not rotated_collectives.reduce_scatter_supports(chunk, x.shape[1], **kw)
+        or not cores
     ):
         return scatter_rows(x, axis_name)
     return rotated_collectives.reduce_scatter_chunks(
@@ -1698,10 +1709,13 @@ def rotated_gather_rows(x, rank, table, axis_name):
     "all_gather") and `rank` (this core's mesh index, int32 [1]); the same
     rows, copied. Another dtype, or a chunk shape the kernel does not take,
     keeps gather_rows."""
-    cores = rotated_collectives.cores_of_table(table)
+    cores = _table_cores(table)
     chunk = x.shape[0] // token_chunks(x.shape[0] * lax.axis_size(axis_name))
-    if x.dtype != jnp.bfloat16 or not rotated_collectives.all_gather_supports(
-        chunk, x.shape[1], cores=cores
+    kw = {"cores": cores} if cores and cores != rotated_collectives.CORES else {}
+    if (
+        x.dtype != jnp.bfloat16
+        or not rotated_collectives.all_gather_supports(chunk, x.shape[1], **kw)
+        or not cores
     ):
         return gather_rows(x, axis_name)
     return rotated_collectives.all_gather_chunks(

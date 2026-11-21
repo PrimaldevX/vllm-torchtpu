@@ -73,7 +73,10 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
 from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
-from vllm_torchtpu.kernels.mla.absorb_q import absorb_q
+from vllm_torchtpu.kernels.mla.absorb_q import (
+    HEAD_TAIL_LANES,
+    absorb_q,
+)
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
 from vllm_torchtpu.layers.adapter import small_all_reduce_op
@@ -92,6 +95,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     FP8_PALLAS_SCALE,
     FP8_PALLAS_WEIGHT,
     KEEP_VLLM_LAYOUT_ATTR,
+    PREQUANT_ATTR,
     WEIGHT_FLIPPED_ATTR,
     PrequantSlot,
     _fp8_linear_pallas_hbm_pinned_jax,
@@ -123,6 +127,53 @@ def _fake_after(x: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
 # Registered at import: Dynamo cannot trace a lock-guarded registration.
 _after = pallas.jax_op("pallas::after", _after_jax)
 _after.register_fake(_fake_after)
+
+
+def _standalone_fused_qb_absorb_jax(
+    q_c: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Standalone `q_b_proj + absorb_q_head` for prefill layers without a
+    token split (e.g. dense MLP layers 0..2 or when TPU_PREFILL_SEQ_PARALLEL=0)."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        absorb_q_head,
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+        xla_prequantized_matmul,
+    )
+
+    q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+    w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+    if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16):
+        return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16)
+    q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, jnp.bfloat16)
+    return absorb_q_head(q_proj, w_uk_bf16)
+
+
+def _fake_standalone_fused_qb_absorb(
+    q_c: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del w_qb, s_qb
+    t = q_c.shape[0]
+    heads, _, rank_dim = w_uk_t.shape
+    return (
+        q_c.new_empty((t, heads, rank_dim)),
+        q_c.new_empty((t, heads, HEAD_TAIL_LANES)),
+    )
+
+
+_STANDALONE_FUSED_QB_ABSORB_OP = pallas.jax_op(
+    "pallas::mla_standalone_fused_qb_absorb", _standalone_fused_qb_absorb_jax
+)
+_STANDALONE_FUSED_QB_ABSORB_OP.register_fake(_fake_standalone_fused_qb_absorb)
 
 # Skip indexer scoring when every sequence in the batch is shorter than
 # `index_topk`, where the top-k is the identity and the scores decide nothing.
@@ -2825,23 +2876,26 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         assert self.q_a_layernorm is not None
         parts = [self.q_a_layernorm(q_c), self.kv_a_layernorm(kv_c), k_pe]
         count = getattr(self, "fp8_q_latent_projections", 0)
-        if token_split.quantized_gather and count:
-            projections = self._q_latent_projection_modules()
-            w_uk_t = (
-                _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
-                if (
-                    getattr(token_split, "fused_qb_absorb", False)
-                    and envs.TPU_MLA_ABSORB_Q_FROM_HEAD
-                    and self.dcp_q_replicate
-                    and getattr(self, "decode_prologue", False)
-                    and getattr(self, "_rope_neox_permuted", False)
-                    and llama_4_scaling is None
-                    and self.qk_head_dim % 128 == 0
-                    and vllm_compilation_backends.model_tag == "backbone"
-                    and tokens > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
-                )
-                else None
+        want_quant = bool(getattr(token_split, "quantized_gather", False))
+        want_fused = bool(getattr(token_split, "fused_qb_absorb", False))
+        w_uk_t = (
+            _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+            if (
+                want_fused
+                and count
+                and (envs.TPU_MLA_ABSORB_Q_FROM_HEAD or envs.TPU_MLA_ABSORB_FULL_Q)
+                and self.dcp_q_replicate
+                and getattr(self, "decode_prologue", False)
+                and getattr(self, "_rope_neox_permuted", False)
+                and llama_4_scaling is None
+                and self.qk_head_dim % 128 == 0
+                and vllm_compilation_backends.model_tag == "backbone"
+                and tokens > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
             )
+            else None
+        )
+        if count and (w_uk_t is not None or want_quant):
+            projections = self._q_latent_projection_modules()
             if count == 1:
                 if w_uk_t is not None:
                     ql_nope, q_pe, kv_c_normed, k_pe = (
@@ -3109,11 +3163,44 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     if q is None:
                         q = self.q_b_proj(q_c)[0]
                 elif q is None:
-                    qb_slot = getattr(self, "_nq_qb_slot", None)
-                    if q_c_fp8 is not None and qb_slot is not None:
-                        # q_b_proj's XLA matmul takes the norm's fp8 q_c.
-                        qb_slot.value = q_c_fp8
-                    q = self.q_b_proj(q_c)[0]
+                    w_uk_t_standalone = (
+                        _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+                        if (
+                            envs.TPU_PREFILL_FUSED_QB_ABSORB
+                            and (
+                                envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+                                or envs.TPU_MLA_ABSORB_FULL_Q
+                            )
+                            and self.dcp_q_replicate
+                            and getattr(self, "decode_prologue", False)
+                            and getattr(self, "_rope_neox_permuted", False)
+                            and llama_4_scaling is None
+                            and self.qk_head_dim % 128 == 0
+                            and vllm_compilation_backends.model_tag == "backbone"
+                            and q_c is not None
+                            and q_c_fp8 is None
+                            and q_c.device.type == "tpu"
+                            and q_c.dtype == torch.bfloat16
+                            and q_c.dim() == 2
+                            and q_c.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+                            and is_xla_fp8_projection(self.q_b_proj)
+                            and getattr(self.q_b_proj, PREQUANT_ATTR, None) is None
+                        )
+                        else None
+                    )
+                    if w_uk_t_standalone is not None:
+                        ql_nope_absorbed, q = _STANDALONE_FUSED_QB_ABSORB_OP(
+                            q_c,
+                            cast(torch.Tensor, self.q_b_proj.weight),
+                            cast(torch.Tensor, self.q_b_proj.weight_scale),
+                            w_uk_t_standalone,
+                        )
+                    else:
+                        qb_slot = getattr(self, "_nq_qb_slot", None)
+                        if q_c_fp8 is not None and qb_slot is not None:
+                            # q_b_proj's XLA matmul takes the norm's fp8 q_c.
+                            qb_slot.value = q_c_fp8
+                        q = self.q_b_proj(q_c)[0]
             else:
                 assert self.kv_a_proj_with_mqa is not None, (
                     "kv_a_proj_with_mqa is required when q_lora_rank is None"

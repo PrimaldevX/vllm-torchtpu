@@ -55,24 +55,35 @@ def part_rows(rows, align=1, parts=PARTS):
     return [align * (units // parts + (j < units % parts)) for j in range(parts)]
 
 
-def supports(shape, dtype):
+def supports(shape, dtype, cores=rc.CORES):
     """Whether all_gather takes a per-core block of `shape` and `dtype`: at
     least two dims and every part a non-empty whole number of row tiles."""
-    if len(shape) < 2:
+    if len(shape) < 2 or cores not in rc.SUPPORTED_CORES:
         return False
+    parts = rc.spec_for(cores).nsub
     align = row_align(shape, dtype)
-    return shape[0] % align == 0 and shape[0] >= PARTS * align
+    return shape[0] % align == 0 and shape[0] >= parts * align
 
 
 def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
-    """x [r, ...] (this core's rows) -> [16 r, ...] of x's dtype, row block m
-    the rows of mesh index m. rank int32 [1] (this core's mesh index), table
-    int32 [CORES * TABLE_WIDTH] (rotated_collectives.peer_table "all_gather")."""
+    """x [r, ...] (this core's rows) -> [cores * r, ...] of x's dtype, row
+    block m the rows of mesh index m. rank int32 [1] (this core's mesh index),
+    table int32 [cores * TABLE_WIDTH] (rotated_collectives.peer_table "all_gather")."""
+    spec = rc.spec_for_table(table)
+    cores, chips, phases, parts, ag_blocks = (
+        spec.cores,
+        spec.chips,
+        spec.phases,
+        spec.nsub,
+        spec.ag_blocks,
+    )
     r = x.shape[0]
-    if not supports(x.shape, x.dtype):
-        raise ValueError(f"row all_gather does not take {x.dtype} {x.shape}")
-    counts = part_rows(r, row_align(x.shape, x.dtype))
-    starts = [sum(counts[:j]) for j in range(PARTS)]
+    if not supports(x.shape, x.dtype, cores=cores):
+        raise ValueError(
+            f"row all_gather ({cores} cores) does not take {x.dtype} {x.shape}"
+        )
+    counts = part_rows(r, row_align(x.shape, x.dtype), parts=parts)
+    starts = [sum(counts[:j]) for j in range(parts)]
 
     def blk(ref, block, j):
         return ref.at[pl.ds(block * r + starts[j], counts[j])]
@@ -84,9 +95,13 @@ def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None
         def at(column):
             return t_ref[base + column]
 
-        mate = at(rc._MATE)
-        peers = [at(rc._PARTNER + j * 3 + k) for j in range(PARTS) for k in range(3)]
-        rc._barrier([mate] + peers[:3], axis, dict_ids)
+        mate = at(spec.mate)
+        peers = [
+            at(spec.partner + j * phases + k)
+            for j in range(parts)
+            for k in range(phases)
+        ]
+        rc._barrier([mate] + peers[:phases], axis, dict_ids)
 
         local_in = pltpu.make_async_copy(x_ref, stage, lsem)
         local_in.start()
@@ -104,36 +119,36 @@ def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None
         def own(j):
             return x_ref.at[pl.ds(starts[j], counts[j])]
 
-        for j in range(PARTS):
+        for j in range(parts):
             remote(own(j), blk(o_ref, me, j), msend, mrecv, mate)
-        for k in range(4):
-            for j in range(PARTS):
+        for k in range(phases + 1):
+            for j in range(parts):
                 if k > 0:
                     for i in range(2 ** (k - 1)):
-                        n = j * 7 + 2 ** (k - 1) - 1 + i
-                        block = at(rc._AG_RECV + n)
+                        n = j * ag_blocks + 2 ** (k - 1) - 1 + i
+                        block = at(spec.ag_recv + n)
                         land = blk(o_ref, block, j)
                         rc._wait(land, recv.at[n])
                         remote(land, land, msend, mrecv, mate)
-                if k < 3:
-                    partner = peers[j * 3 + k]
+                if k < phases:
+                    partner = peers[j * phases + k]
                     for i in range(2**k):
-                        n = j * 7 + 2**k - 1 + i
-                        block = at(rc._AG_SEND + n)
+                        n = j * ag_blocks + 2**k - 1 + i
+                        block = at(spec.ag_send + n)
                         src = own(j) if i == 0 else blk(o_ref, block, j)
                         remote(src, blk(o_ref, block, j), send, recv.at[n], partner)
         local_in.wait()
         local_out = pltpu.make_async_copy(stage, o_ref.at[pl.ds(me * r, r)], lsem)
         local_out.start()
-        rc._wait(o_ref.at[pl.ds(0, 7 * r)], send)
-        rc._wait(o_ref.at[pl.ds(0, 8 * r)], msend)
-        rc._wait(o_ref.at[pl.ds(0, 8 * r)], mrecv)
+        rc._wait(o_ref.at[pl.ds(0, ag_blocks * r)], send)
+        rc._wait(o_ref.at[pl.ds(0, chips * r)], msend)
+        rc._wait(o_ref.at[pl.ds(0, chips * r)], mrecv)
         local_out.wait()
 
     kw = {"interpret": interpret} if interpret is not None else {}
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((rc.CORES * r, *x.shape[1:]), x.dtype),
+        out_shape=jax.ShapeDtypeStruct((cores * r, *x.shape[1:]), x.dtype),
         in_specs=[
             pl.BlockSpec(memory_space=pltpu.SMEM),
             pl.BlockSpec(memory_space=pltpu.SMEM),
@@ -144,13 +159,13 @@ def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None
             pltpu.VMEM(x.shape, x.dtype),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
-            pltpu.SemaphoreType.DMA((7 * PARTS,)),
+            pltpu.SemaphoreType.DMA((ag_blocks * parts,)),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
         ],
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID, vmem_limit_bytes=32 << 20
         ),
-        name=name or f"rotated_row_all_gather_r{r}",
+        name=name or f"rotated_row_all_gather_c{cores}_r{r}",
         **kw,
     )(rank.reshape(1).astype(jnp.int32), table, x)

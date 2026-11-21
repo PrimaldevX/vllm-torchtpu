@@ -809,7 +809,9 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
         core_major = envs.TPU_MOE_PREFILL_GATHER_ONCE
         if core_major:
             w, ids, x_scale = gather_routes(w, ids, x_scale, axis)
-            if rotated is not None and row_all_gather.supports(x_q.shape, x_q.dtype):
+            if rotated is not None and row_all_gather.supports(
+                x_q.shape, x_q.dtype, cores=n_ranks
+            ):
                 x_q = row_all_gather.all_gather(
                     x_q, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis
                 )
@@ -859,10 +861,12 @@ def _ep_rotated_gather(
     `x` to block-512 FP8 with bf16 scales before the rotated all-gather, cutting
     activation wire bytes in half and reconstructing bf16 `x` after the gather.
     """
+    spec = rotated_collectives.spec_for_table(ag_table)
+    cores = spec.cores
     n = x.shape[0] * n_ranks
     chunks = token_chunks(n)
     chunk = x.shape[0] // chunks
-    min_cols = len(rotated_collectives.ROTATIONS) * rotated_collectives.LANES
+    min_cols = spec.nsub * rotated_collectives.LANES
     r_u16 = lax.bitcast_convert_type(routes, jnp.uint16).reshape(x.shape[0], -1)
     if (
         gather_fp8
@@ -885,9 +889,9 @@ def _ep_rotated_gather(
         pad = max(min_cols, -(-meta.shape[1] // rotated_collectives.LANES) * rotated_collectives.LANES) - meta.shape[1]
         meta_pad = jnp.pad(meta, ((0, 0), (0, pad))) if pad else meta
         if rotated_collectives.all_gather_supports(
-            chunk, x_q.shape[1], x_q.dtype
+            chunk, x_q.shape[1], x_q.dtype, cores=cores
         ) and rotated_collectives.all_gather_supports(
-            chunk, meta_pad.shape[1], meta_pad.dtype
+            chunk, meta_pad.shape[1], meta_pad.dtype, cores=cores
         ):
             gq, gmeta = rotated_collectives.all_gather_many_chunks(
                 (x_q, meta_pad), rank, jnp.asarray(ag_table), axis=axis, chunk=chunk
@@ -904,8 +908,10 @@ def _ep_rotated_gather(
     pad = max(min_cols, -(-r_u16.shape[1] // rotated_collectives.LANES) * rotated_collectives.LANES) - r_u16.shape[1]
     r_pad = jnp.pad(r_u16, ((0, 0), (0, pad))) if pad else r_u16
     if rotated_collectives.all_gather_supports(
-        chunk, x.shape[1], x.dtype
-    ) and rotated_collectives.all_gather_supports(chunk, r_pad.shape[1], r_pad.dtype):
+        chunk, x.shape[1], x.dtype, cores=cores
+    ) and rotated_collectives.all_gather_supports(
+        chunk, r_pad.shape[1], r_pad.dtype, cores=cores
+    ):
         gx, gr_pad = rotated_collectives.all_gather_many_chunks(
             (x, r_pad), rank, jnp.asarray(ag_table), axis=axis, chunk=chunk
         )
@@ -1259,7 +1265,7 @@ def _ep_scatter_places(mesh) -> list | None:
 
 def _rotated_tables(mesh) -> tuple | None:
     """The rotated collectives' peer tables (all-gather, reduce-scatter) over
-    `mesh`, numpy int32, when arming found it a 2x2x2 slice; else None."""
+    `mesh`, numpy int32, when arming found it a 2x2x2 or 2x2x1 slice; else None."""
     places = _ROTATED_PLACES.get(mesh)
     if places is None:
         return None
@@ -1267,7 +1273,7 @@ def _rotated_tables(mesh) -> tuple | None:
         rotated_collectives.peer_table(places, "all_gather"),
         rotated_collectives.peer_table(places, "reduce_scatter"),
         combine_scatter.scatter_table(places)
-        if envs.TPU_MOE_PREFILL_COMBINE_SCATTER
+        if envs.TPU_MOE_PREFILL_COMBINE_SCATTER and len(places) == combine_scatter.CORES
         else None,
     )
 
@@ -1517,15 +1523,15 @@ def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] |
     TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER the first such layer finds its
     mesh's chip places (collective) for the rotated collectives, which need
     TPU_PREFILL_SEQ_PARALLEL_EP."""
-    want_rotated = bool(
-        envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER
-        or envs.TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER
-    )
-    if want_rotated and not envs.TPU_PREFILL_SEQ_PARALLEL_EP:
-        raise ValueError(
-            "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER / _ROTATED_GATHER need "
-            "TPU_PREFILL_SEQ_PARALLEL_EP=1"
-        )
+    want_rotated = False
+    for switch in ("ROTATED_SCATTER", "ROTATED_GATHER"):
+        if getattr(envs, f"TPU_PREFILL_SEQ_PARALLEL_EP_{switch}"):
+            want_rotated = True
+            if not envs.TPU_PREFILL_SEQ_PARALLEL_EP:
+                raise ValueError(
+                    f"TPU_PREFILL_SEQ_PARALLEL_EP_{switch} needs "
+                    "TPU_PREFILL_SEQ_PARALLEL_EP=1"
+                )
     op = getattr(layer.quant_method, _OP_ATTR, None)
     if op is None:
         return None

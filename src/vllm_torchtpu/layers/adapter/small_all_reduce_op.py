@@ -367,8 +367,10 @@ def rotated_places(
     collectives that run rotated, for the log. Shared by every switch that
     arms them, so the MoE and attention paths agree on the mapping.
     Collective (see _chip_places); the same answer on every rank."""
-    if int(mesh.size) != rotated_collectives.CORES:
-        reason = f"the mesh has {int(mesh.size)} cores, not {rotated_collectives.CORES}"
+    size = int(mesh.size)
+    if size not in rotated_collectives.SUPPORTED_CORES:
+        supported = " or ".join(str(c) for c in rotated_collectives.SUPPORTED_CORES)
+        reason = f"the mesh has {size} cores, not {supported}"
     else:
         try:
             places = _chip_places(mesh, mesh_index, gather, who=flag)

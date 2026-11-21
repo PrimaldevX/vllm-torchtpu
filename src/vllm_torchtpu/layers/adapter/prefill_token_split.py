@@ -105,7 +105,7 @@ def _rotated_gather(x, rank, table, axis, ranks):
     """This core's rows x of every core, one rotated all-gather per combine
     chunk; a shape the kernel does not take keeps XLA's all-gather."""
     chunk = x.shape[0] // token_chunks(x.shape[0] * ranks)
-    if not rotated_collectives.all_gather_supports(chunk, x.shape[1]):
+    if not rotated_collectives.all_gather_supports(chunk, x.shape[1], cores=ranks):
         return gather_rows(x, axis)
     return rotated_collectives.all_gather_chunks(
         x, rank, jnp.asarray(table), axis=axis, chunk=chunk
@@ -200,8 +200,10 @@ def quantized_gather_fn(mesh, places, projections: int = 1):
         chunk = rows // token_chunks(rows * ranks)
         block_width = rest_width + 2 + (-(rest_width + 2) % rotated_collectives.LANES)
         if not (
-            rotated_collectives.all_gather_supports(chunk, width, weights[0][0].dtype)
-            and rotated_collectives.all_gather_supports(chunk, block_width)
+            rotated_collectives.all_gather_supports(
+                chunk, width, weights[0][0].dtype, cores=ranks
+            )
+            and rotated_collectives.all_gather_supports(chunk, block_width, cores=ranks)
         ):
             block = _rotated_gather(padded([q, rest], rows), rank, table, axis, ranks)
             return (
@@ -337,8 +339,10 @@ def quantized_gather_absorb_fn(mesh, places, projections: int = 1):
         chunk = rows // token_chunks(rows * ranks)
         block_width = rest_width + 2 + (-(rest_width + 2) % rotated_collectives.LANES)
         if not (
-            rotated_collectives.all_gather_supports(chunk, width, w_qb.dtype)
-            and rotated_collectives.all_gather_supports(chunk, block_width)
+            rotated_collectives.all_gather_supports(
+                chunk, width, w_qb.dtype, cores=ranks
+            )
+            and rotated_collectives.all_gather_supports(chunk, block_width, cores=ranks)
         ):
             block = _rotated_gather(padded([q, rest], rows), rank, table, axis, ranks)
             q_full = block[:, :width]
@@ -479,7 +483,7 @@ def fused_projection_fn(mesh, places):
         chunk = x.shape[0] // token_chunks(x.shape[0])
         if chunk < envs.TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS or not (
             rotated_collectives.matmul_reduce_scatter_supports(
-                chunk, x.shape[1], w_q.shape[1], w_q.dtype
+                chunk, x.shape[1], w_q.shape[1], w_q.dtype, cores=ranks
             )
         ):
             partial = xla_quantized_matmul(x, w_q, w_s)

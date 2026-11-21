@@ -541,7 +541,7 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
             if core_major:
                 w, ids, x_scale = fp8_decode.gather_routes(w, ids, x_scale, axis)
                 if rotated is not None and fp8_decode.row_all_gather.supports(
-                    x_q.shape, x_q.dtype
+                    x_q.shape, x_q.dtype, cores=n_ranks
                 ):
                     x_q = fp8_decode.row_all_gather.all_gather(
                         x_q, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis
@@ -587,7 +587,7 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
         if core_major:
             packed = jax.lax.all_gather(raw_routes, axis, axis=0, tiled=True)
             if rotated is not None and fp8_decode.row_all_gather.supports(
-                x.shape, x.dtype
+                x.shape, x.dtype, cores=n_ranks
             ):
                 gx = fp8_decode.row_all_gather.all_gather(
                     x, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis

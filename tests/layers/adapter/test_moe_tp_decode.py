@@ -954,6 +954,7 @@ def test_get_op_refuses_the_prequant_ep_split(built_bodies):
 _PLACES = [
     ((x, y, z), c) for x in (0, 1) for y in (0, 1) for z in (0, 1) for c in (0, 1)
 ]
+_PLACES_8 = [((x, y, 0), c) for x in (0, 1) for y in (0, 1) for c in (0, 1)]
 
 
 @pytest.mark.parametrize(
@@ -970,8 +971,15 @@ _PLACES = [
         (
             True,
             8,
-            _PLACES,
-            "TPU_MOE_PREFILL_ROTATED_COLLECTIVES: the mesh has 8 cores, not 16; "
+            _PLACES_8,
+            "TPU_MOE_PREFILL_ROTATED_COLLECTIVES: the split MoE op's fp8 row "
+            f"all-gather and last reduce-scatter run rotated over {_PLACES_8}",
+        ),
+        (
+            True,
+            4,
+            _PLACES_8,
+            "TPU_MOE_PREFILL_ROTATED_COLLECTIVES: the mesh has 4 cores, not 8 or 16; "
             "XLA's collectives",
         ),
         (
@@ -986,8 +994,8 @@ def test_rotated_places_logs_the_collectives_it_takes(
     monkeypatch, gather_once, size, places, log
 ):
     """TPU_MOE_PREFILL_ROTATED_COLLECTIVES: the op mesh's chip places when it
-    is a 2x2x2 slice of 2-core chips, else None and XLA's collectives, with
-    the reason logged (small_all_reduce_op.rotated_places); without
+    is a 2x2x2 or 2x2x1 slice of 2-core chips, else None and XLA's collectives,
+    with the reason logged (small_all_reduce_op.rotated_places); without
     TPU_MOE_PREFILL_GATHER_ONCE it raises."""
     from vllm_torchtpu.layers.adapter import small_all_reduce_op
 
@@ -1009,7 +1017,7 @@ def test_rotated_places_logs_the_collectives_it_takes(
         return
     found = moe_tp_decode._rotated_places(topo)
 
-    assert found == (places if log.endswith(f"over {_PLACES}") else None)
+    assert found == (places if log.endswith(f"over {places}") else None)
     assert logs == [log]
 
 
@@ -1049,7 +1057,8 @@ def test_rotated_scatter_needs_the_ep_split(monkeypatch):
 @pytest.mark.parametrize(
     ("size", "index", "places", "reason"),
     [
-        (8, 0, None, "the mesh has 8 cores, not 16"),
+        (4, 0, None, "the mesh has 4 cores, not 8 or 16"),
+        (8, 0, _PLACES_8, None),
         (16, None, None, "there is no EP group"),
         (16, 0, ValueError("not a 2x2x2 slice"), "not a 2x2x2 slice"),
         (16, 0, _PLACES, None),
@@ -1059,8 +1068,8 @@ def test_rotated_scatter_places_fall_back_to_xla_with_the_reason(
     monkeypatch, size, index, places, reason
 ):
     """TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER: the EP group's chip places
-    of a 2x2x2 slice; a mesh the rotated kernel cannot run over keeps XLA's
-    reduce-scatter and logs why."""
+    of a 2x2x2 or 2x2x1 slice; a mesh the rotated kernel cannot run over keeps
+    XLA's reduce-scatter and logs why."""
     from vllm_torchtpu.layers.adapter import small_all_reduce_op
 
     def chip_places(mesh, mesh_index, gather=None, who=None):
@@ -1081,7 +1090,7 @@ def test_rotated_scatter_places_fall_back_to_xla_with_the_reason(
         assert found == places
         assert logs == [
             "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER: the split EP MoE's "
-            f"reduce-scatters run rotated over {_PLACES}"
+            f"reduce-scatters run rotated over {places}"
         ]
     else:
         assert found is None
@@ -1474,4 +1483,96 @@ def test_ep_rotated_gather_matches_gather_rows_on_16_devices():
             a, b = gx.astype(np.float32).reshape(-1), rx.astype(np.float32).reshape(-1)
             cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
             assert cos > 0.999
+
+
+@pytest.mark.multichip
+def test_ep_rotated_gather_and_scatter_match_xla_on_8_devices():
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels.experimental import rotated_collectives as rc
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
+        _as_words,
+        gather_rows,
+        rotated_scatter_rows,
+        scatter_rows,
+    )
+
+    devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
+    if len(devices) < 8:
+        pytest.skip("needs 8 CPU devices")
+    devices = devices[:8]
+    mesh = Mesh(np.asarray(devices), ("d",))
+    sharding = NamedSharding(mesh, P("d"))
+
+    rng = np.random.default_rng(23)
+    perm = rng.permutation(8)
+    places = [(((int(c) >> 1) & 1, (int(c) >> 2) & 1, 0), int(c) & 1) for c in perm]
+    ag_table = rc.peer_table(places, "all_gather")
+    rs_table = rc.peer_table(places, "reduce_scatter")
+    # r = 512 -> 8 * 512 = 4096 tokens (2 combine chunks of 2048).
+    r, h = 512, 1024
+    x_np = rng.integers(-8, 9, (8, r, h)).astype(jnp.bfloat16)
+    p_np = rng.integers(-8, 9, (8, 8 * r, h)).astype(jnp.bfloat16)
+    ids_np = rng.integers(0, 256, (8, r, TOPK), dtype=np.int32)
+    w_np = np.abs(rng.standard_normal((8, r, TOPK))).astype(jnp.bfloat16)
+
+    for gather_fp8 in (False, True):
+
+        def per_core(rank, xb, pb, idsb, wb, fp8=gather_fp8):
+            x = xb[0]
+            p = pb[0]
+            raw = jnp.concatenate([idsb[0].astype(jnp.int32), _as_words(wb[0])], 1)
+            gx, gr = moe_tp_decode._ep_rotated_gather(
+                x, raw, rank, ag_table, "d", 8, fp8
+            )
+            sy = rotated_scatter_rows(p, rank, rs_table, "d")
+            return (
+                gx[None],
+                gr[None],
+                gather_rows(x, "d")[None],
+                gather_rows(raw, "d")[None],
+                sy[None],
+                scatter_rows(p, "d")[None],
+            )
+
+        args = [
+            jax.device_put(jnp.asarray(a), sharding)
+            for a in (
+                np.arange(8, dtype=np.int32).reshape(8, 1),
+                x_np,
+                p_np,
+                ids_np,
+                w_np,
+            )
+        ]
+        fn = jax.jit(
+            jax.shard_map(
+                per_core,
+                mesh=mesh,
+                in_specs=(P("d"),) * 5,
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )
+        pltpu.reset_tpu_interpret_mode_state()
+        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
+            gx, gr, rx, rr, sy, ry = jax.tree.map(
+                np.asarray, jax.block_until_ready(fn(*args))
+            )
+        assert not interpret_pallas_call.races.races_found
+        assert np.array_equal(gr, rr)
+        assert np.array_equal(sy.view(np.uint16), ry.view(np.uint16))
+        if not gather_fp8:
+            assert np.array_equal(gx.view(np.uint16), rx.view(np.uint16))
+        else:
+            a, b = gx.astype(np.float32).reshape(-1), rx.astype(np.float32).reshape(-1)
+            cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+            assert cos > 0.999
+
 

@@ -65,6 +65,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     kv_cache_append,
     streamindex_topk,
     streamindex_topk_dcp,
+    verify_share,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
     register_indexer_layer,
@@ -787,11 +788,128 @@ def _streamidx_shared_meta_for(prefix: str) -> bool:
     )
 
 
+def _verify_share_config(prefix: str) -> tuple[int, int, int, int] | None:
+    """TPU_DSA_VERIFY_TOPK_SHARE for the indexer at `prefix`, as `(mode,
+    num_speculative_tokens, max_tokens, decode_bkvp)`, or None when off.
+
+    Off without speculative decoding (every request then has one row, nothing
+    to share) and for the MTP draft layer, whose step-0 top-k IndexShare
+    saves for the later draft steps.
+    """
+    mode = envs.TPU_DSA_VERIFY_TOPK_SHARE
+    if not mode:
+        return None
+    if mode not in (verify_share.MODE_MIXED, verify_share.MODE_DECODE):
+        raise ValueError(f"TPU_DSA_VERIFY_TOPK_SHARE must be 0, 1 or 2, got {mode}")
+    vllm_config = get_current_vllm_config_or_none()
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    num_spec = getattr(spec_config, "num_speculative_tokens", None)
+    if not isinstance(num_spec, int) or num_spec < 1:
+        return None
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    num_layers = getattr(hf_config, "num_hidden_layers", None)
+    if _is_draft_layer_prefix(
+        prefix, num_layers if isinstance(num_layers, int) else None
+    ):
+        return None
+    return (
+        int(mode),
+        num_spec,
+        envs.TPU_DSA_VERIFY_TOPK_SHARE_MAX_TOKENS,
+        envs.TPU_DSA_VERIFY_TOPK_SHARE_BKVP,
+    )
+
+
+def _verify_share_rows(
+    share: tuple[int, int, int, int] | None,
+    num_tokens: int,
+    num_seqs: int,
+    dcp_size: int,
+) -> int | None:
+    """Static row count of the shared indexer call for this bucket, or None."""
+    if share is None:
+        return None
+    return verify_share.shared_row_count(num_tokens, num_seqs, dcp_size, share[2])
+
+
+def _verify_share_block_sizes(
+    block_sizes: tuple[tuple[int, int, int], tuple[int, int, int]],
+    share: tuple[int, int, int, int] | None,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """TPU_DSA_VERIFY_TOPK_SHARE=2: the DECODE pass's KV pages per block
+    widened to TPU_DSA_VERIFY_TOPK_SHARE_BKVP (never narrowed below what the
+    SMEM budget already forced)."""
+    kv_pages, q_per_block = block_sizes
+    if share is None or share[0] != verify_share.MODE_DECODE or share[3] <= 0:
+        return block_sizes
+    return (max(kv_pages[0], share[3]),) + tuple(kv_pages[1:]), q_per_block
+
+
+def _verify_share_score_inputs(
+    share: tuple[int, int, int, int] | None,
+    q: jax.Array,
+    weights: jax.Array,
+    seq_lens: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    dcp_size: int,
+) -> tuple[int | None, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """`(share_rows, q, weights, seq_lens, cu_q_lens, distribution)` the
+    scoring call takes: each request's first row under
+    TPU_DSA_VERIFY_TOPK_SHARE on a bucket it applies to, else the inputs as
+    they are (`share_rows` None)."""
+    share_rows = _verify_share_rows(share, q.shape[0], seq_lens.shape[0], dcp_size)
+    if share_rows is None:
+        return None, q, weights, seq_lens, cu_q_lens, distribution
+    assert share is not None
+    return (
+        share_rows,
+        *verify_share.compact_inputs(
+            q, weights, seq_lens, cu_q_lens, share_rows, share[0]
+        ),
+    )
+
+
+def _verify_share_expand_dcp(
+    share: tuple[int, int, int, int] | None,
+    share_rows: int | None,
+    local_topk: jax.Array,
+    seq_lens: jax.Array,
+    cu_q_lens: jax.Array,
+    *,
+    num_tokens: int,
+    mesh,
+    dcp_size: int,
+    interleave_size: int,
+    rank_ids: jax.Array | None,
+) -> jax.Array:
+    """The shared rows back as one DCP top-k row per token (no-op when the
+    bucket did not share)."""
+    if share_rows is None:
+        return local_topk
+    assert share is not None
+    return verify_share.expand_rows_dcp(
+        local_topk,
+        seq_lens,
+        cu_q_lens,
+        mesh=mesh,
+        axis_name=DCP_AXIS_NAME,
+        num_tokens=num_tokens,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+        num_new=share[1],
+        rank_ids=rank_ids,
+    )
+
+
 @SparseAttnIndexer.register_oot
 class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._shared_meta = _streamidx_shared_meta_for(self.k_cache.prefix)
+        # TPU_DSA_VERIFY_TOPK_SHARE: resolved before the ops capture it.
+        self._verify_share = _verify_share_config(self.k_cache.prefix)
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
         self.topk_op = self._build_streamidx_op()
@@ -860,6 +978,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        verify_share_cfg = getattr(self, "_verify_share", None)
 
         def _streamidx_topk_jax(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -916,6 +1035,29 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            # TPU_DSA_VERIFY_TOPK_SHARE: score each request's first row only
+            # (every row's K was written above with the full metadata).
+            num_tokens = q.shape[0]
+            share_rows = _verify_share_rows(
+                verify_share_cfg, num_tokens, seq_lens.shape[0], 1
+            )
+            score_seq_lens, score_cu_q_lens, score_distribution = (
+                seq_lens,
+                cu_q_lens,
+                distribution,
+            )
+            if share_rows is not None:
+                assert verify_share_cfg is not None
+                q, weights, score_seq_lens, score_cu_q_lens, score_distribution = (
+                    verify_share.compact_inputs(
+                        q,
+                        weights,
+                        seq_lens,
+                        cu_q_lens,
+                        share_rows,
+                        verify_share_cfg[0],
+                    )
+                )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
                 cache_kv,
@@ -923,18 +1065,22 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 small_bucket,
                 mixed_bkvp,
                 decode_pack,
-                seq_lens,
+                score_seq_lens,
                 page_indices,
                 chunk_tokens,
             )
+            if share_rows is not None:
+                kv_pages_per_block, queries_per_block = _verify_share_block_sizes(
+                    (kv_pages_per_block, queries_per_block), verify_share_cfg
+                )
             topk_indices = streamindex_topk(
                 q,
                 weights,
                 cache_kv,
-                seq_lens,
+                score_seq_lens,
                 page_indices,
-                cu_q_lens,
-                distribution,
+                score_cu_q_lens,
+                score_distribution,
                 k=topk,
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
@@ -948,6 +1094,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
             )
+            if share_rows is not None:
+                assert verify_share_cfg is not None
+                topk_indices = verify_share.expand_rows(
+                    topk_indices,
+                    seq_lens,
+                    cu_q_lens,
+                    0,
+                    num_tokens=num_tokens,
+                    dcp_size=1,
+                    interleave_size=1,
+                    num_new=verify_share_cfg[1],
+                )
             return cache_kv, topk_indices
 
         def _fake(q_bytes, weights, cache_kv, *args, **kwargs):
@@ -977,6 +1135,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring,
                 shared_meta,
                 kv_cache_mode,
+                verify_share_cfg,
             ),
             build_op,
         )
@@ -1033,6 +1192,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        verify_share_cfg = getattr(self, "_verify_share", None)
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
@@ -1099,6 +1259,25 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            # TPU_DSA_VERIFY_TOPK_SHARE: scoring, local top-k and merge on
+            # each request's first row (every row's K is written above).
+            num_tokens = q.shape[0]
+            (
+                share_rows,
+                q,
+                weights,
+                score_seq_lens,
+                score_cu_q_lens,
+                score_distribution,
+            ) = _verify_share_score_inputs(
+                verify_share_cfg,
+                q,
+                weights,
+                seq_lens,
+                cu_q_lens,
+                distribution,
+                dcp_size,
+            )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
                 cache_kv,
@@ -1106,10 +1285,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 small_bucket,
                 mixed_bkvp,
                 decode_pack,
-                seq_lens,
+                score_seq_lens,
                 page_indices,
                 chunk_tokens,
             )
+            if share_rows is not None:
+                kv_pages_per_block, queries_per_block = _verify_share_block_sizes(
+                    (kv_pages_per_block, queries_per_block), verify_share_cfg
+                )
             overlap = {}
             if qb_overlap:
                 overlap = dict(
@@ -1124,10 +1307,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 q,
                 weights,
                 cache_kv,
-                seq_lens,
+                score_seq_lens,
                 page_indices,
-                cu_q_lens,
-                distribution,
+                score_cu_q_lens,
+                score_distribution,
                 mesh=mesh,
                 k=topk,
                 compression_ratio=1,
@@ -1151,10 +1334,22 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta=shared_meta,
                 **overlap,
             )
+            local_topk, q_out = out if qb_overlap else (out, None)
+            local_topk = _verify_share_expand_dcp(
+                verify_share_cfg,
+                share_rows,
+                local_topk,
+                seq_lens,
+                cu_q_lens,
+                num_tokens=num_tokens,
+                mesh=mesh,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                rank_ids=rank_ids_arg,
+            )
             if qb_overlap:
-                local_topk, q_out = out
                 return cache_kv, local_topk, q_out
-            return cache_kv, out
+            return cache_kv, local_topk
 
         # Fixed arity: torch custom-op schemas take no varargs. One signature
         # per (q_b overlap, rank operand) variant; trailing operands in that
@@ -1432,6 +1627,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        verify_share_cfg = getattr(self, "_verify_share", None)
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
@@ -1499,6 +1695,25 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 compact=k_write_compact,
             )
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            # TPU_DSA_VERIFY_TOPK_SHARE: scoring, local top-k and merge on
+            # each request's first row; q_b and the absorb still see them all.
+            num_tokens = q.shape[0]
+            (
+                share_rows,
+                q,
+                weights,
+                score_seq_lens,
+                score_cu_q_lens,
+                score_distribution,
+            ) = _verify_share_score_inputs(
+                verify_share_cfg,
+                q,
+                weights,
+                seq_lens,
+                cu_q_lens,
+                distribution,
+                dcp_size,
+            )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
                 cache_kv,
@@ -1506,19 +1721,23 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 small_bucket,
                 mixed_bkvp,
                 decode_pack,
-                seq_lens,
+                score_seq_lens,
                 page_indices,
                 chunk_tokens,
             )
+            if share_rows is not None:
+                kv_pages_per_block, queries_per_block = _verify_share_block_sizes(
+                    (kv_pages_per_block, queries_per_block), verify_share_cfg
+                )
             large = _dcp_indexer_a2a_for_bucket(q.shape[0], True, a2a_min_tokens)
             local_topk, (q_out, ql_nope) = streamindex_topk_dcp(
                 q,
                 weights,
                 cache_kv,
-                seq_lens,
+                score_seq_lens,
                 page_indices,
-                cu_q_lens,
-                distribution,
+                score_cu_q_lens,
+                score_distribution,
                 mesh=mesh,
                 k=topk,
                 compression_ratio=1,
@@ -1546,6 +1765,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 merge_overlap_args=(w_uk_t,),
                 overlap_pin_max_tokens=pin_max_tokens,
                 overlap_out_specs=(replicated, replicated),
+            )
+            local_topk = _verify_share_expand_dcp(
+                verify_share_cfg,
+                share_rows,
+                local_topk,
+                seq_lens,
+                cu_q_lens,
+                num_tokens=num_tokens,
+                mesh=mesh,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                rank_ids=rank_ids_arg,
             )
             return cache_kv, local_topk, q_out, ql_nope
 

@@ -241,6 +241,9 @@ if TYPE_CHECKING:
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
+    TPU_DSA_VERIFY_TOPK_SHARE: int = 0
+    TPU_DSA_VERIFY_TOPK_SHARE_MAX_TOKENS: int = 256
+    TPU_DSA_VERIFY_TOPK_SHARE_BKVP: int = 16
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED: bool = False
     TPU_STREAMIDX_MIXED_KV_PAGES: int | None = None
@@ -2169,6 +2172,38 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # num_tokens is short of the table height (decode). Same values either way.
     "TPU_INDEXER_TOPK_SHARED_READ": env_bool(
         "TPU_INDEXER_TOPK_SHARED_READ", default=True
+    ),
+    # DSA verify-row top-k sharing (an approximation; off by default). Under
+    # MTP every decode request carries K + 1 consecutive query rows. With this
+    # set, the target model's indexer layers score and pick the top-k for one
+    # row per request -- its first row, the committed position -- and every
+    # verify row of the request reuses that set plus its own newer positions
+    # (row j also gets positions p0 + 1 .. p0 + j, the draft tokens up to and
+    # including itself, which row 0's causal top-k can never hold). So the
+    # StreamIndex scoring, the local SparseCore top-k and the cross-rank merge
+    # run on one row per request instead of K + 1; the KV gather and the
+    # attention kernel still read one list per row. Row 0's list is the one
+    # it gets today; rows 1..K attend over row 0's selection instead of
+    # their own, so outputs (and the KV of accepted drafts) change: gate on
+    # real-acceptance accuracy before enabling. The MTP draft layer and
+    # buckets above TPU_DSA_VERIFY_TOPK_SHARE_MAX_TOKENS are untouched.
+    #   0: off.
+    #   1: score the shared rows in the MIXED pass (the packed q-block kernel
+    #      today's verify rows use: scoring time about unchanged, top-k and
+    #      merge on 1/(K+1) of the rows).
+    #   2: score them in the DECODE pass (q_len 1, 4 requests per block,
+    #      TPU_DSA_VERIFY_TOPK_SHARE_BKVP KV pages per block): scoring work
+    #      per request drops K+1-fold; kernel speed at long context untuned.
+    "TPU_DSA_VERIFY_TOPK_SHARE": env_nonnegative_int("TPU_DSA_VERIFY_TOPK_SHARE", 0),
+    # Largest padded token bucket TPU_DSA_VERIFY_TOPK_SHARE applies to (the
+    # decode buckets); larger buckets keep one top-k per row.
+    "TPU_DSA_VERIFY_TOPK_SHARE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DSA_VERIFY_TOPK_SHARE_MAX_TOKENS", 256
+    ),
+    # KV pages per block of the DECODE pass under TPU_DSA_VERIFY_TOPK_SHARE=2
+    # (0 keeps the indexer's default decode block).
+    "TPU_DSA_VERIFY_TOPK_SHARE_BKVP": env_nonnegative_int(
+        "TPU_DSA_VERIFY_TOPK_SHARE_BKVP", 16
     ),
     # Query-token chunk size for sparse MLA attention (GLM-5.2 / DSv3.2-style):
     # each chunk gathers its tokens' top-k KV rows into one buffer and then

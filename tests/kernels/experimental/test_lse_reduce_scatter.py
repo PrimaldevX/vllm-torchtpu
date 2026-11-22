@@ -237,10 +237,132 @@ def test_8core_comparison_sees_the_merge_weights(merge8):
 
 
 @pytest.mark.parametrize("cores", [8, 16])
-@pytest.mark.parametrize("tokens", [512, 1024, 2048])
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
 @pytest.mark.parametrize("w_bytes", [1, 2])
 def test_takes_the_served_buckets(cores, tokens, w_bytes):
     assert lrs.chunks_supports(tokens, 64, 512, 256, w_bytes, cores=cores)
+
+
+@pytest.mark.multichip
+def test_8core_t4096_two_chunks_matches_reference():
+    """8-core (2x2x1) T=4096 merge split into 2 chunks of 2048 tokens with
+    bf16 W_UV (C=512, V=256, H=64) matches the unsharded softmax merge and
+    an XLA all-gather + bf16 reduce-scatter reference."""
+    ranks = 8
+    if jax.device_count() != ranks:
+        pytest.skip("requires 8 devices; CPU virtual devices are sufficient")
+    t, c_lat, chunks = 4096, 512, 2
+    span = t // chunks
+    rng = np.random.default_rng(4096)
+    o = jnp.asarray(rng.standard_normal((ranks, t, H, c_lat)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((H, c_lat, V)) * 0.05, jnp.bfloat16)
+    lse = (rng.standard_normal((ranks, t, H)) * 3 + 20).astype(np.float32)
+    lse[rng.random((ranks, t, H)) < 0.15] = -np.inf
+    lse[:, :5] = -np.inf
+    o = o.at[:, :5].set(jnp.nan)
+
+    cores = [((x, y, 0), k) for x in range(2) for y in range(2) for k in range(2)]
+    order = rng.permutation(ranks)
+    table = jnp.asarray(
+        rotated_collectives.peer_table([cores[i] for i in order], "reduce_scatter")
+    )
+    mesh = Mesh(np.asarray(jax.devices()[:ranks]).reshape(1, ranks), ("lane", "dcp"))
+    spec = P("dcp")
+
+    def body(x, lse_, rank):
+        parts = [x[0][c * span : (c + 1) * span] for c in range(chunks)]
+        parts += parts[-1:] * (O_PARTS - chunks)
+        return lrs.lse_matmul_reduce_scatter_chunks(
+            tuple(parts),
+            w,
+            None,
+            lse_[0],
+            rank,
+            table,
+            axis="dcp",
+            other_ids={"lane": 0},
+            interpret=pltpu.InterpretParams(),
+        )[None]
+
+    def put(a):
+        return jax.device_put(a, NamedSharding(mesh, spec))
+
+    run = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh, in_specs=(spec,) * 3, out_specs=spec, check_vma=False
+        )
+    )
+    pltpu.reset_tpu_interpret_mode_state()
+    got = np.asarray(
+        jax.block_until_ready(
+            run(
+                put(o),
+                put(jnp.asarray(lse)),
+                put(jnp.arange(ranks, dtype=jnp.int32).reshape(ranks, 1)),
+            )
+        )
+    ).astype(np.float64)
+
+    proj = jnp.einsum(
+        "nthc,hcv->nhtv",
+        o.astype(jnp.float32),
+        w.astype(jnp.float32),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    proj_f64 = np.asarray(proj.astype(jnp.bfloat16).astype(jnp.float32), np.float64)
+    lse_ht = np.transpose(lse, (0, 2, 1)).astype(np.float64)
+    weights = _softmax_weights(lse_ht)
+    assert _elements_off(got, proj_f64, weights, ranks=ranks) == 0
+
+    # Also compare against XLA LSE all-gather + bf16-rounded sequential RS.
+    hb = H // ranks
+    terms_bf16 = jnp.where(
+        jnp.asarray(weights[..., None], jnp.float32) > 0,
+        proj.astype(jnp.bfloat16).astype(jnp.float32)
+        * jnp.asarray(weights[..., None], jnp.float32),
+        0.0,
+    ).astype(jnp.bfloat16)
+    acc = terms_bf16[0]
+    for r in range(1, ranks):
+        acc = (acc.astype(jnp.float32) + terms_bf16[r].astype(jnp.float32)).astype(
+            jnp.bfloat16
+        )
+    xla_ref = np.asarray(acc, np.float64)
+    terms_f64 = np.where(weights[..., None] > 0, proj_f64, 0.0)
+    for core in range(ranks):
+        heads = slice(core * hb, (core + 1) * hb)
+        denom = np.abs(terms_f64[:, heads]).max(axis=0) + 1e-30
+        err_vs_xla = np.abs(got[core] - xla_ref[heads]) / denom
+        assert int(np.count_nonzero(~(err_vs_xla <= (ULPS + 2) * 2.0**-8))) == 0
+
+
+def test_lse_rs_applies_at_t4096_with_env_knobs(monkeypatch):
+    """`lse_rs_applies` at T=4096, H=64, C=512, V=256 on 8 DCP cores activates
+    when `TPU_DCP_MERGE_LSE_RS_MAX_TOKENS=4096` and
+    `TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS=4096` bound `_merge_chunks(4096)` to 2."""
+    from vllm_torchtpu.layers.adapter import cp_mla_attention
+
+    monkeypatch.setattr(cp_mla_attention, "_LSE_RS_WORLD", 8)
+    monkeypatch.setattr(cp_mla_attention, "_LSE_RS_OPS", {False: object(), True: object()})
+    monkeypatch.setenv("TPU_DCP_MERGE_RS_BF16", "1")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED", "8")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_MIN_TOKENS", "512")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_LSE_AG", "1")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", "4096")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_SMALL", "2")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", "2048")
+    monkeypatch.setenv("TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", "2048")
+
+    chunks_v16 = cp_mla_attention._merge_chunks(4096)
+    assert chunks_v16 == 8
+    assert not cp_mla_attention.lse_rs_applies(4096, chunks_v16, 64, 512, 256, 2)
+
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", "4096")
+    monkeypatch.setenv("TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", "4096")
+    chunks_v17 = cp_mla_attention._merge_chunks(4096)
+    assert chunks_v17 == 2
+    for w_bytes in (1, 2):
+        assert cp_mla_attention.lse_rs_applies(4096, chunks_v17, 64, 512, 256, w_bytes)
 
 
 @pytest.mark.parametrize(

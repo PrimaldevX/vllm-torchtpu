@@ -265,6 +265,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS: int = 128
+    TPU_SPARSE_MLA_TQ_PIPELINE: bool = False
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
@@ -1244,6 +1245,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS": env_nonnegative_int(
         "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS", 128
     ),
+    # TurboQuant (turboquant_4bit_nc) sparse MLA on prefill / mixed buckets
+    # (more than FUSED_PREP_MAX_TOKENS tokens): each attention grid step runs
+    # its tokens as one unrolled software pipeline (token b's 4-bit unpack, QK
+    # and softmax ahead of token b - 1's PV), as the FP8 body does, instead of
+    # a two-token loop that waits out its matmul and cross-lane latencies on
+    # every iteration. Bit-identical outputs and log-sum-exps. Decode buckets
+    # keep the loop.
+    "TPU_SPARSE_MLA_TQ_PIPELINE": env_bool("TPU_SPARSE_MLA_TQ_PIPELINE", default=False),
     # Prefill buckets on the live-group fused prep (TPU_DCP_MLA_MIXED_FUSED_PREP):
     # each chunk's SparseCore gather copies the request's newest 4096 cache rows
     # into Spmem once and serves every 16-key stream that lies there from that

@@ -1048,7 +1048,15 @@ def sparse_mla_attention(
             sm_scale=sm_scale or 1.0,
             k_scale=dequant_scale,
             cache_layout=cache_layout,
-            turboquant=use_tq,
+            **({"turboquant": True} if use_tq else {}),
+            # TPU_SPARSE_MLA_TQ_PIPELINE: prefill / mixed buckets only.
+            **(
+                {"turboquant_pipeline": True}
+                if use_tq
+                and envs.TPU_SPARSE_MLA_TQ_PIPELINE
+                and topk_idx.shape[0] > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+                else {}
+            ),
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
@@ -1774,6 +1782,10 @@ def sparse_mla_attention_dcp(
             ),
             out_pieces_order=envs.TPU_DCP_MLA_PIECE_ORDER,
             turboquant=use_tq,
+            # TPU_SPARSE_MLA_TQ_PIPELINE: prefill / mixed buckets only.
+            turboquant_pipeline=bool(
+                use_tq and envs.TPU_SPARSE_MLA_TQ_PIPELINE and not decode_bucket
+            ),
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,

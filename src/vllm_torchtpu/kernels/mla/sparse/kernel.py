@@ -1839,6 +1839,7 @@ def _attention_kernel(
     send_exchange: tuple | None = None,
     recv_in: bool = False,
     turboquant: bool = False,
+    turboquant_pipeline: bool = False,
 ):
     rope_scale = k_scale
     _, nope_tokens_per_row = _nope_words_and_packing(
@@ -3617,7 +3618,14 @@ def _attention_kernel(
             if turboquant:
                 from vllm_torchtpu.kernels.mla.sparse import turboquant as sparse_tq
 
-                sparse_tq.run_tq_batch(
+                # TPU_SPARSE_MLA_TQ_PIPELINE: the whole batch as one software
+                # pipeline (bitwise the same results as the bounded loop).
+                run_tq = (
+                    sparse_tq.run_tq_batch_pipelined
+                    if turboquant_pipeline
+                    else sparse_tq.run_tq_batch
+                )
+                run_tq(
                     batch_size=batch_size,
                     batch_start_seq_idx=batch_start_seq_idx,
                     bi_sem_idx=bi_sem_idx,
@@ -3996,6 +4004,7 @@ def prepare_outputs(
         "gather_window_cache",
         "out_pieces_order",
         "turboquant",
+        "turboquant_pipeline",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -4060,6 +4069,7 @@ def sparse_ragged_paged_attention(
     gather_window_cache: bool = False,
     out_pieces_order: str = "barrier",
     turboquant: bool = False,
+    turboquant_pipeline: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -4268,6 +4278,11 @@ def sparse_ragged_paged_attention(
         the grid never reaches hold no defined value; their lse stays -inf,
         so a DCP merge weights them 0. Every row the grid writes is
         bit-identical.
+      turboquant_pipeline: TPU_SPARSE_MLA_TQ_PIPELINE, with `turboquant`. The
+        TurboQuant body runs each grid step's tokens as one unrolled software
+        pipeline (token b's unpack, QK and softmax ahead of token b - 1's PV,
+        as the FP8 body) instead of a two-token loop whose every iteration
+        waits out its matmul and cross-lane latencies. Bit-identical.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -4819,6 +4834,7 @@ def sparse_ragged_paged_attention(
             out_vmem=out_vmem,
             gather_window_cache=window_cache,
             turboquant=turboquant,
+            turboquant_pipeline=turboquant and turboquant_pipeline,
             **extra,
         )
 
@@ -5040,6 +5056,7 @@ def sparse_attention_chunk(
     gather_window_cache: bool = False,
     order_dep: jax.Array | None = None,
     turboquant: bool = False,
+    turboquant_pipeline: bool = False,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -5417,6 +5434,7 @@ def sparse_attention_chunk(
             send_exchange=send_exchange,
             recv_in=send_recv_in is not None,
             turboquant=turboquant,
+            turboquant_pipeline=turboquant and turboquant_pipeline,
         )
         if live_views is None and row_levers and row_widths and capped_windows:
             # Decode body levers on the row-widths body.
@@ -5444,7 +5462,7 @@ def sparse_attention_chunk(
         if out_vmem:
             scope_name += "-ov"
         if turboquant:
-            scope_name += "-tq"
+            scope_name += "-tqp" if turboquant_pipeline else "-tq"
         num_prefetch = len(scalar_prefetches)
         # Merge pieces: q is read-only; the lse input (and the carried piece
         # output, the operand after it) alias the two outputs.

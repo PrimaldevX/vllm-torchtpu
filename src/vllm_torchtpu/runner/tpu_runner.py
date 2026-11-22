@@ -2630,7 +2630,14 @@ class TPUModelRunner(GPUModelRunner):
         # so letting the base also correct would double-count.
         for req_state in self.requests.values():
             req_state.prev_num_draft_len = 0
+        from vllm_torchtpu.runner.decode_prompt_copy import (
+            install_decode_skip_prompt_copy,
+        )
+
         self._install_spec_token_room_guard()
+        install_decode_skip_prompt_copy(
+            self.input_batch, speculative_config=self.speculative_config
+        )
         copies = scheduler_output.kv_cache_block_copies
         use_page_local_copy = bool(copies and self.is_unified_pool_used())
         # Per-layer (non-pooled) attention caches, e.g. DCP fine-grained

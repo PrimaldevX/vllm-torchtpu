@@ -298,6 +298,9 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
     TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS: int = 64
     TPU_PREFIX_AWARE_MAX_WAIT_S: float = 0.0
+    TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
+    TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
+    TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
     TPU_RAIDEN_INLINE_LOAD: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
@@ -2347,6 +2350,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # seconds is admitted ahead of warmer requests, oldest first, so a saturated
     # prefill does not starve long cold prompts. 0 turns aging off.
     "TPU_PREFIX_AWARE_MAX_WAIT_S": env_float("TPU_PREFIX_AWARE_MAX_WAIT_S", 0.0),
+    # PrefixAwareScheduler: maximum number of long prefills (those admitting
+    # strictly more than TPU_PREFIX_AWARE_LONG_TOKENS HBM-uncached prompt
+    # tokens) that may run concurrently in prefill. 0 keeps admission
+    # unlimited; >= 1 serializes or bounds concurrent long prefills while
+    # letting warm/short turns bypass queued long prefills.
+    "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
+    ),
+    # PrefixAwareScheduler: HBM-uncached prompt-token threshold above which an
+    # admitted prefill counts toward TPU_PREFIX_AWARE_MAX_LONG_RUNNING.
+    "TPU_PREFIX_AWARE_LONG_TOKENS": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_LONG_TOKENS", 8192
+    ),
+    # PrefixAwareScheduler: when True alongside TPU_PREFIX_AWARE_MAX_LONG_RUNNING
+    # > 0, allow admitting the next waiting long prefill in the same step when
+    # a running long prefill finishes its final chunk mid-step and short
+    # waiting prompts do not fill the remaining step token budget.
+    "TPU_PREFIX_AWARE_STEP_FILL": env_bool(
+        "TPU_PREFIX_AWARE_STEP_FILL", default=False
+    ),
     # Offload tier: serve the whole tier hit when no KV cache group is
     # annotated as an MTP/EAGLE drafter group. The pinned vLLM then flags every
     # group as a drafter group and pops the last chunk of every tier hit (vLLM

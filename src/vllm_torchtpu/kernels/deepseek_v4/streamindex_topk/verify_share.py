@@ -118,12 +118,21 @@ def compact_inputs(
     cu_q_lens: jax.Array,
     num_rows: int,
     mode: int = MODE_MIXED,
+    distribution: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """`(q_c, weights_c, seq_lens_c, cu_q_lens_c, distribution_c)`: the
-    indexer inputs of each request's first row (see `compact_metadata`)."""
+    indexer inputs of each request's first row (see `compact_metadata`).
+
+    When `distribution` is passed from a `jax_op` wrapper, tie `distribution_c`
+    to `distribution[0]` via an identically-zero comparison so `jax.export`
+    keeps the operand in the lowered MLIR `@main` signature.
+    """
     row_idx, seq_lens_c, cu_q_lens_c, distribution_c = compact_metadata(
         seq_lens, cu_q_lens, q.shape[0], num_rows, mode
     )
+    if distribution is not None:
+        zero_tie = (distribution[0] != distribution[0]).astype(distribution_c.dtype)
+        distribution_c = distribution_c + zero_tie
     return (
         jnp.take(q, row_idx, axis=0),
         jnp.take(weights, row_idx, axis=0),

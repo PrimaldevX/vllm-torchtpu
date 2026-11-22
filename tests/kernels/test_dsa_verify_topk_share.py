@@ -201,6 +201,38 @@ def test_compact_metadata_and_inputs():
     np.testing.assert_array_equal(np.asarray(w_c[:, 0]), [0, 4, 8, 9, 0, 0, 0, 0])
 
 
+def test_jax_export_preserves_distribution_operand():
+    """`pallas.jax_op` lowers via `jax.export.export(jax.jit(fn))` and passes
+    all PyTorch tensor operands to `call_custom_kernel`; `distribution` must
+    remain live in `@main` so MLIR inlining sees matching operand counts."""
+    import jax
+    import jax.numpy as jnp
+    from jax import export as jexport
+
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op as m
+
+    share = (1, K_SPEC, 256, 16)
+
+    def fn(q, w, sl, cu, dist):
+        _, qc, wc, slc, cuc, dc = m._verify_share_score_inputs(
+            share, q, w, sl, cu, dist, N_DEV
+        )
+        return qc, wc, slc, cuc, dc
+
+    exp = jexport.export(jax.jit(fn))(
+        jax.ShapeDtypeStruct((96, 64, 128), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((96, 64), jnp.float32),
+        jax.ShapeDtypeStruct((24,), jnp.int32),
+        jax.ShapeDtypeStruct((25,), jnp.int32),
+        jax.ShapeDtypeStruct((3,), jnp.int32),
+    )
+    main_line = next(
+        ln for ln in exp.mlir_module().splitlines() if "func.func public @main" in ln
+    )
+    for idx in range(5):
+        assert f"%arg{idx}:" in main_line, main_line
+
+
 def test_expand_rows_single_rank_semantics():
     """dcp_size 1: global positions; row j adds p0+1..p0+j, padding empty, a
     full row gives up its tail, a long row gets its own and K-1 earlier."""

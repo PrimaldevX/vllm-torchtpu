@@ -866,7 +866,13 @@ def _verify_share_score_inputs(
     return (
         share_rows,
         *verify_share.compact_inputs(
-            q, weights, seq_lens, cu_q_lens, share_rows, share[0]
+            q,
+            weights,
+            seq_lens,
+            cu_q_lens,
+            share_rows,
+            share[0],
+            distribution=distribution,
         ),
     )
 
@@ -1056,6 +1062,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                         cu_q_lens,
                         share_rows,
                         verify_share_cfg[0],
+                        distribution=distribution,
                     )
                 )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(

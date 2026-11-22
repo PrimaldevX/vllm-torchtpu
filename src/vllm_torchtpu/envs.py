@@ -400,6 +400,7 @@ if TYPE_CHECKING:
     TPU_FP8_LINEAR_PALLAS_SITES: str = "q_b_proj,self_attn.o_proj,mlp.gate_up_proj"
     TPU_SAMPLER_VERIFY_TRIM: bool = False
     TPU_SAMPLER_VERIFY_TRIM_ROWS: list[int] = []
+    TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     VLLM_TPU_DECODE_SKIP_PROMPT_COPY: bool = False
     TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
@@ -2747,6 +2748,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with the same state, so the stream (and every token) is unchanged as long
     # as nothing else draws from the default generator while serving.
     "TPU_SAMPLER_GRAPH_RNG": env_bool("TPU_SAMPLER_GRAPH_RNG", default=True),
+    # Target LM head + bonus/rejection sampler: keep target logits sharded across
+    # TP ranks ([rows, V_shard]) on steps with no logprobs and no structured
+    # outputs, fusing bonus sampling, draft-token probability lookup, optional
+    # distributed top-k/top-p radix bisection, and two-stage inverse-CDF
+    # categorical sampling into one compiled program across both real and
+    # synthetic rejection modes. Off (default) gathers full [rows, V] logits.
+    "TPU_SAMPLER_VOCAB_PARALLEL_TARGET": env_bool(
+        "TPU_SAMPLER_VOCAB_PARALLEL_TARGET", default=False
+    ),
     # With TPU_FP8_LINEAR_PALLAS: the skinny kernel takes its per-channel weight
     # scale as an HBM operand and DMAs it to VMEM itself, issued with the weight
     # ring. Without it XLA stages the scale (o_proj f32[6144]) into VMEM with a copy

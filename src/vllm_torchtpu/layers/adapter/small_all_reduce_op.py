@@ -149,6 +149,7 @@ _DP_COMBINE = False
 _MM_AR_OP = None
 # The same kernel with the value up-projection first (TPU_FUSED_UV_OPROJ).
 _UV_MM_AR_OP = None
+_UV_SCALED_MM_AR_OP = None
 
 
 def _build_all_reduce(mesh, psum_above: int | None = None, pair_rows: int = 0):
@@ -258,13 +259,62 @@ def _build_matmul_all_reduce(mesh, waves: bool, max_m: int):
     )
 
 
-def _build_uv_matmul_all_reduce(mesh, waves: bool, max_m: int):
+def _build_uv_matmul_all_reduce(
+    mesh, waves: bool, max_m: int, scaled: bool = False
+):
     """The fused op with W_UV first: fn(x_lat [rows, heads * latent], w_uv [heads,
-    latent, v], w [heads * v, n] fp8, w_s [n] f32, rank int32 [1]) per core -> the
-    sum over the cores of bf16(per-head x_lat @ w_uv) @ w * scales, [rows, n]."""
+    latent, v], [w_uv_s,] w [heads * v, n] fp8, w_s [n] f32, rank int32 [1]) per core
+    -> the sum over the cores of bf16(per-head x_lat @ w_uv [* w_uv_s]) @ w * scales,
+    [rows, n]."""
     n = mesh.shape[EP_AXIS_NAME]
     spec = PartitionSpec(EP_AXIS_NAME)
     limit_m = max(fp8_oproj_all_reduce.LIMIT_M, max_m)
+
+    if scaled:
+
+        def body_scaled(x_lat, w_uv, w_uv_s, w, w_s, rank):
+            return fp8_oproj_all_reduce.fp8_uv_matmul_all_reduce(
+                x_lat,
+                w_uv,
+                w,
+                w_s,
+                rank,
+                num_cores=n,
+                axis=EP_AXIS_NAME,
+                out_dtype=jax.numpy.bfloat16,
+                w_uv_scale=w_uv_s,
+                waves=waves,
+                max_m=max_m,
+                limit_m=limit_m,
+            )
+
+        def fn_scaled(
+            x_lat: jax.Array,
+            w_uv: jax.Array,
+            w_uv_s: jax.Array,
+            w: jax.Array,
+            w_s: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                body_scaled,
+                mesh=mesh,
+                in_specs=(spec,) * 6,
+                out_specs=spec,
+                check_vma=False,
+            )(x_lat, w_uv, w_uv_s, w, w_s, rank)
+
+        def fake_scaled(x_lat, w_uv, w_uv_s, w, w_s, rank):
+            return x_lat.new_empty((x_lat.shape[0], w.shape[1]), dtype=torch.bfloat16)
+
+        return sharded_jax_op(
+            "pallas::fp8_uv_scaled_matmul_all_reduce",
+            fn_scaled,
+            mesh=mesh,
+            input_partition_specs=(spec,) * 6,
+            output_partition_specs=spec,
+            fake=fake_scaled,
+        )
 
     def body(x_lat, w_uv, w, w_s, rank):
         return fp8_oproj_all_reduce.fp8_uv_matmul_all_reduce(
@@ -478,7 +528,8 @@ def prebuild(hidden_size: int = 0) -> None:
     the mesh comes from a collective. A no-op unless TPU_SMALL_ALL_REDUCE.
     hidden_size is the model's, the width of the chip-pair self-test."""
     global _AR_OP, _AR_SIZED_OP, _RS_OP, _RANK, _CORES, _MESH_RANKS, _DP_COMBINE
-    global _AR_VALID_OP, _VALID_TILE_ROWS, _MM_AR_OP, _UV_MM_AR_OP, _PAIR_ROWS
+    global _AR_VALID_OP, _VALID_TILE_ROWS, _MM_AR_OP, _UV_MM_AR_OP
+    global _UV_SCALED_MM_AR_OP, _PAIR_ROWS
     if not envs.TPU_SMALL_ALL_REDUCE or _AR_OP is not None:
         return
     mesh = build_ep_mesh()
@@ -526,6 +577,9 @@ def prebuild(hidden_size: int = 0) -> None:
         if envs.TPU_FUSED_UV_OPROJ:
             _UV_MM_AR_OP = _build_uv_matmul_all_reduce(
                 mesh, envs.TPU_FUSED_OPROJ_AR_WAVES, fused_max_rows()
+            )
+            _UV_SCALED_MM_AR_OP = _build_uv_matmul_all_reduce(
+                mesh, envs.TPU_FUSED_OPROJ_AR_WAVES, fused_max_rows(), scaled=True
             )
     logger.info(
         "Small collectives armed | cores=%d | max_rows=%d | "
@@ -684,30 +738,40 @@ def row_parallel_or(x: torch.Tensor, layer) -> torch.Tensor:
 
 
 def _uv_weight(attn_layer):
-    """W_UV [heads, latent, v] when it is in the activation dtype (no scale)."""
+    """`(W_UV [heads, latent, v], W_UV_scale | None)` when supported, else None."""
     w_uv = getattr(attn_layer, "W_UV", None)
+    if w_uv is None or w_uv.dim() != 3:
+        return None
+    w_uv_s = getattr(attn_layer, "W_UV_scale", None)
+    if w_uv_s is None:
+        if w_uv.dtype != torch.bfloat16:
+            return None
+        return w_uv, None
+    heads, _, v = w_uv.shape
     if (
-        w_uv is None
-        or getattr(attn_layer, "W_UV_scale", None) is not None
-        or w_uv.dim() != 3
-        or w_uv.dtype != torch.bfloat16
+        w_uv.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+        or w_uv_s.dtype not in (torch.bfloat16, torch.float32)
+        or tuple(w_uv_s.shape) not in ((heads, v), (heads, 1, v))
     ):
         return None
-    return w_uv
+    return w_uv, w_uv_s
 
 
 def uv_oproj_fits(rows, attn_layer, layer) -> bool:
     """Whether a decode block of ``rows`` takes W_UV + o_proj + all-reduce in one
     kernel (TPU_FUSED_UV_OPROJ): a warmup trace, the fused o_proj kernel's
-    weights, a bf16 W_UV and a supported block. Static at trace time, so the
-    attention op is told before it runs whether to return the latent."""
-    if _UV_MM_AR_OP is None or not (
-        torch.compiler.is_compiling() and shape_variants.in_warmup()
-    ):
+    weights, a supported W_UV (+ optional W_UV_scale) and a supported block.
+    Static at trace time, so the attention op is told before it runs whether to
+    return the latent."""
+    if not (torch.compiler.is_compiling() and shape_variants.in_warmup()):
         return False
     weights = _fused_layer_weights(layer)
-    w_uv = _uv_weight(attn_layer)
-    if weights is None or w_uv is None:
+    uv_weights = _uv_weight(attn_layer)
+    if weights is None or uv_weights is None:
+        return False
+    w_uv, w_uv_s = uv_weights
+    op_ready = _UV_MM_AR_OP is not None if w_uv_s is None else _UV_SCALED_MM_AR_OP is not None
+    if not op_ready:
         return False
     w, _ = weights
     heads, latent, _ = w_uv.shape
@@ -727,7 +791,12 @@ def uv_row_parallel(x_lat: torch.Tensor, attn_layer, layer) -> torch.Tensor:
     """``layer(bmm(x_lat, W_UV))[0]`` in one kernel, for a block ``uv_oproj_fits``
     passed; the latent rows [rows, heads * latent] come from the attention op."""
     weights = _fused_layer_weights(layer)
-    w_uv = _uv_weight(attn_layer)
-    assert _UV_MM_AR_OP is not None and weights is not None and w_uv is not None
+    uv_weights = _uv_weight(attn_layer)
+    assert weights is not None and uv_weights is not None
     w, w_s = weights
-    return _UV_MM_AR_OP(retain(x_lat), w_uv, w, w_s, _RANK)
+    w_uv, w_uv_s = uv_weights
+    if w_uv_s is None:
+        assert _UV_MM_AR_OP is not None
+        return _UV_MM_AR_OP(retain(x_lat), w_uv, w, w_s, _RANK)
+    assert _UV_SCALED_MM_AR_OP is not None
+    return _UV_SCALED_MM_AR_OP(retain(x_lat), w_uv, w_uv_s, w, w_s, _RANK)

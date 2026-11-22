@@ -658,3 +658,112 @@ def test_fused_flag_defaults_on(monkeypatch):
     monkeypatch.delenv("TPU_FUSED_OPROJ_AR_WAVES", raising=False)
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR"]() is True
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR_WAVES"]() is True
+
+
+@pytest.mark.parametrize("k_tp8", [2048, 1536])
+def test_tp8_shapes_take_the_fused_kernel(fused, k_tp8):
+    layer = _RowParallel(k=k_tp8, n=N_OPROJ)
+    x = _block(16, hidden=k_tp8)
+    assert op.row_parallel_or(x, layer) is fused.return_value
+    (block, w, w_s, rank), _ = fused.call_args
+    torch.testing.assert_close(block, x, rtol=0, atol=0)
+    assert w is layer.weight and w_s is layer.weight_scale and rank is op._RANK
+    assert layer.calls == 0
+
+
+def test_uv_oproj_supports_unscaled_bf16_and_scaled_fp8_w_uv(armed, monkeypatch):
+    from types import SimpleNamespace
+
+    uv_unscaled = Mock(name="uv_mm_ar_op")
+    uv_scaled = Mock(name="uv_scaled_mm_ar_op")
+    monkeypatch.setattr(op, "_UV_MM_AR_OP", uv_unscaled)
+    monkeypatch.setattr(op, "_UV_SCALED_MM_AR_OP", uv_scaled)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_MAX_ROWS", 96)
+
+    layer = _RowParallel(k=2048, n=N_OPROJ)
+    x_lat = _block(64, hidden=8 * 512)
+
+    # 1. Unscaled bfloat16 W_UV -> _UV_MM_AR_OP (5 operands)
+    attn_bf16 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256, dtype=torch.bfloat16),
+        W_UV_scale=None,
+    )
+    assert op.uv_oproj_fits(64, attn_bf16, layer)
+    assert op.uv_row_parallel(x_lat, attn_bf16, layer) is uv_unscaled.return_value
+    (lat_arg, wuv_arg, w_arg, ws_arg, rank_arg), _ = uv_unscaled.call_args
+    torch.testing.assert_close(lat_arg, x_lat, rtol=0, atol=0)
+    assert wuv_arg is attn_bf16.W_UV and w_arg is layer.weight
+    assert ws_arg is layer.weight_scale and rank_arg is op._RANK
+    uv_scaled.assert_not_called()
+
+    # 2. Scaled float8_e4m3fn W_UV + [8, 1, 256] bf16 scale -> _UV_SCALED_MM_AR_OP (6 operands)
+    attn_fp8_3d = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 1, 256, dtype=torch.bfloat16),
+    )
+    assert op.uv_oproj_fits(64, attn_fp8_3d, layer)
+    assert op.uv_row_parallel(x_lat, attn_fp8_3d, layer) is uv_scaled.return_value
+    (lat_s, wuv_s, scale_s, w_s_arg, ws_s_arg, rank_s), _ = uv_scaled.call_args
+    torch.testing.assert_close(lat_s, x_lat, rtol=0, atol=0)
+    assert wuv_s is attn_fp8_3d.W_UV and scale_s is attn_fp8_3d.W_UV_scale
+    assert w_s_arg is layer.weight and ws_s_arg is layer.weight_scale
+    assert rank_s is op._RANK
+
+    # 3. Scaled float8_e4m3fn W_UV + [8, 256] f32 scale -> also supported
+    attn_fp8_2d = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 256, dtype=torch.float32),
+    )
+    assert op.uv_oproj_fits(64, attn_fp8_2d, layer)
+
+    # 4. Reject mismatched W_UV_scale shape or unscaled fp8 W_UV
+    bad_shape = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 2, 256, dtype=torch.bfloat16),
+    )
+    assert not op.uv_oproj_fits(64, bad_shape, layer)
+    unscaled_fp8 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=None,
+    )
+    assert not op.uv_oproj_fits(64, unscaled_fp8, layer)
+
+
+def test_prebuild_builds_both_unscaled_and_scaled_uv_ops(monkeypatch):
+    import types
+    import vllm.distributed.parallel_state as ps
+
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE", True)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_DRAFT", False)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_CHIP_PAIRS", 0)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_VALID_ROWS", False)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR", True)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_UV_OPROJ", True)
+    for name in ("_AR_OP", "_RS_OP", "_MM_AR_OP", "_UV_MM_AR_OP", "_UV_SCALED_MM_AR_OP"):
+        monkeypatch.setattr(op, name, None)
+    monkeypatch.setattr(
+        op,
+        "build_ep_mesh",
+        lambda: types.SimpleNamespace(shape={op.EP_AXIS_NAME: CORES}),
+    )
+    group = types.SimpleNamespace(ranks=list(MESH))
+    monkeypatch.setattr(op, "get_ep_group", lambda: group)
+    monkeypatch.setattr(op, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(op.torch, "tensor", lambda *a, **k: "rank")
+    monkeypatch.setattr(op, "_build_all_reduce", lambda *a, **k: "ar")
+    monkeypatch.setattr(op, "_build_reduce_scatter", lambda *a, **k: "rs")
+    monkeypatch.setattr(op, "_build_matmul_all_reduce", lambda *a, **k: "mm_ar")
+    built_uv = []
+    monkeypatch.setattr(
+        op,
+        "_build_uv_matmul_all_reduce",
+        lambda mesh, waves, max_m, scaled=False: (
+            built_uv.append(scaled) or ("uv_scaled" if scaled else "uv_unscaled")
+        ),
+    )
+    monkeypatch.setattr(ps, "get_dp_group", lambda: group)
+    monkeypatch.setattr(ps, "get_tp_group", lambda: group)
+    op.prebuild(HIDDEN)
+    assert built_uv == [False, True]
+    assert op._UV_MM_AR_OP == "uv_unscaled"
+    assert op._UV_SCALED_MM_AR_OP == "uv_scaled"

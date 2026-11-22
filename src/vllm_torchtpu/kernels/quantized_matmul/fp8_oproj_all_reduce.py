@@ -51,8 +51,12 @@ MAX_M = 16
 # through EXTENDED_LIMIT_M = 128 rows when explicitly opted in).
 LIMIT_M = 96
 EXTENDED_LIMIT_M = 128
-# (k, n) -> (tile, nbuf): fp8_skinny's measured o_proj ring ("n", 2048, 3).
-TUNED = {(1024, 6144): (2048, 3)}
+# (k, n) -> (tile, nbuf): fp8_skinny's measured row-parallel rings.
+TUNED = {
+    (1024, 6144): (2048, 3),  # o_proj (TP16)
+    (2048, 6144): (1024, 3),  # o_proj (TP8)
+    (1536, 6144): (2048, 3),  # dense down_proj (TP8)
+}
 
 
 def supports(
@@ -97,8 +101,16 @@ def _kernel(
     q_dtype,
     waves,
     uv_heads,
+    uv_scaled=False,
 ):
-    if uv_heads:
+    wuvs_vmem = None
+    if uv_heads and uv_scaled:
+        (x_ref, wuv_hbm, wuvs_vmem, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf,
+         wsem, ws_vmem, ws_sem, recv, red, rs_send, rs_recv, ag_send, ag_recv,
+         loc, wuv_vmem, wuv_sem, xv_ref) = refs  # fmt: skip
+        wuv_copy = pltpu.make_async_copy(wuv_hbm, wuv_vmem, wuv_sem)
+        wuv_copy.start()
+    elif uv_heads:
         (x_ref, wuv_hbm, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf, wsem, ws_vmem,
          ws_sem, recv, red, rs_send, rs_recv, ag_send, ag_recv, loc, wuv_vmem,
          wuv_sem, xv_ref) = refs  # fmt: skip
@@ -130,18 +142,26 @@ def _kernel(
 
     if uv_heads:
         # The value up-projection of each head, as the bmm it replaces: the
-        # latent in its own dtype times W_UV, f32 accumulation, rounded to the
-        # activation dtype.
+        # latent in its own dtype times W_UV, f32 accumulation, optional
+        # per-channel W_UV_scale in f32, rounded once to the activation dtype.
         wuv_copy.wait()
         c = x_ref.shape[1] // uv_heads
         v = wuv_vmem.shape[2]
         for h in range(uv_heads):
+            w_h = (
+                wuv_vmem[h]
+                if wuv_vmem.dtype == jnp.float8_e4m3fn
+                else wuv_vmem[h].astype(x_ref.dtype)
+            )
             y_h = jax.lax.dot_general(
                 x_ref[:, h * c : (h + 1) * c],
-                wuv_vmem[h].astype(x_ref.dtype),
+                w_h,
                 dn,
                 preferred_element_type=jnp.float32,
             )
+            if uv_scaled:
+                assert wuvs_vmem is not None
+                y_h = y_h * wuvs_vmem[:, h * v : (h + 1) * v]
             xv_ref[:, h * v : (h + 1) * v] = y_h.astype(xv_ref.dtype)
         x = xv_ref[...]
     else:
@@ -200,7 +220,7 @@ def _kernel(
         for o in range(n):
             push_owner(o)
 
-    slots = recv.at[pl.ds(0, n - 1)]  # the byte count of 15 chunks
+    slots = recv.at[pl.ds(0, n - 1)]  # the byte count of (n - 1) inbound chunks
     pltpu.make_async_copy(recv.at[0], recv.at[0], loc.at[0]).wait()
     pltpu.make_async_copy(slots, slots, rs_recv).wait()
     acc = recv[0].astype(jnp.float32)
@@ -232,9 +252,10 @@ def _kernel(
 
 @functools.cache
 def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=None):
-    """`uv` = (heads, latent width, latent dtype, W_UV dtype): the kernel takes the
-    latent [m, heads * latent width] and W_UV [heads, latent width, k / heads]
-    and projects it first (x_dtype is then the activation dtype)."""
+    """`uv` = (heads, latent width, latent dtype, W_UV dtype, scaled): the kernel
+    takes the latent [m, heads * latent width] and W_UV [heads, latent width,
+    k / heads] (plus W_UV_scale [1, k] f32 in VMEM when `scaled`) and projects it
+    first (x_dtype is then the activation dtype)."""
     t, nbuf = TUNED[(k, n_out)]
     n_tiles = n_out // t
     nbuf = max(1, min(nbuf, n_tiles))
@@ -258,14 +279,18 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     in_specs = [vmem, hbm, hbm]
     heads = 0
+    uv_scaled = False
     if uv is not None:
-        heads, latent, _, wuv_dtype = uv
+        if len(uv) == 5:
+            heads, latent, _, wuv_dtype, uv_scaled = uv
+        else:
+            heads, latent, _, wuv_dtype = uv
         scratch += [
             pltpu.VMEM((heads, latent, k // heads), wuv_dtype),  # W_UV
             pltpu.SemaphoreType.DMA,
             pltpu.VMEM((m, k), x_dtype),  # the projected values
         ]
-        in_specs = [vmem, hbm, hbm, hbm]
+        in_specs = [vmem, hbm, vmem, hbm, hbm] if uv_scaled else [vmem, hbm, hbm, hbm]
     kern = functools.partial(
         _kernel,
         n=num_cores,
@@ -276,6 +301,7 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
         q_dtype=w_dtype,
         waves=waves,
         uv_heads=heads,
+        uv_scaled=uv_scaled,
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
@@ -283,13 +309,14 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
         out_specs=vmem,
         scratch_shapes=scratch,
     )
+    uv_tag = ("uvs_" if uv_scaled else "uv_") if uv else ""
     return pl.pallas_call(
         kern,
         out_shape=jax.ShapeDtypeStruct((m, n_out), x_dtype),
         grid_spec=grid_spec,
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         name=(
-            f"fp8_{'uv_' if uv else ''}oproj_all_reduce{'_w' if waves else ''}"
+            f"fp8_{uv_tag}oproj_all_reduce{'_w' if waves else ''}"
             f"_m{m}_k{k}_n{n_out}"
         ),
     )
@@ -384,28 +411,62 @@ def _call_uv_constrained(call, idx, rank, x_lat, w_uv, w_s2, w_stack):
     )
 
 
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_uv_scaled_constrained(call, idx, rank, x_lat, w_uv, w_uv_s2, w_s2, w_stack):
+    return call(
+        idx,
+        rank,
+        x_lat,
+        pltpu.with_memory_space_constraint(w_uv, pltpu.HBM),
+        w_uv_s2,
+        pltpu.with_memory_space_constraint(w_s2, pltpu.HBM),
+        pltpu.with_memory_space_constraint(w_stack, pltpu.HBM),
+    )
+
+
 def fp8_uv_matmul_all_reduce(
-    x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype, waves=False,
-    max_m=MAX_M, limit_m=LIMIT_M,
+    x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype,
+    w_uv_scale=None, waves=False, max_m=MAX_M, limit_m=LIMIT_M,
 ):  # fmt: skip
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
     with v = the per-head bmm of x_lat [m, heads * latent] and w_uv [heads, latent,
-    k / heads] rounded to out_dtype, inside a shard_map over that axis: the value
+    k / heads] (optionally scaled by `w_uv_scale` `[heads, 1, v]` or `[heads, v]` in
+    float32) rounded to out_dtype, inside a shard_map over that axis: the value
     up-projection, the output projection and its all-reduce in one kernel."""
     m, width = x_lat.shape
     heads, latent, v = w_uv.shape
     k, n_out = w_q.shape
     if width != heads * latent or heads * v != k:
         raise ValueError(f"latent {x_lat.shape}, W_UV {w_uv.shape}, w {w_q.shape}")
+    if w_uv_scale is not None and w_uv_scale.shape not in (
+        (heads, v),
+        (heads, 1, v),
+    ):
+        raise ValueError(
+            f"W_UV_scale {w_uv_scale.shape} incompatible with W_UV {w_uv.shape}"
+        )
     if not supports_uv(m, heads, latent, k, n_out, num_cores, max_m, limit_m):
         raise ValueError(
             f"[{m}, {width}] -> [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )
-    uv = (heads, latent, jnp.dtype(x_lat.dtype).name, w_uv.dtype)
+    scaled = w_uv_scale is not None
+    uv = (heads, latent, jnp.dtype(x_lat.dtype).name, w_uv.dtype, scaled)
     call = _build(
         m, k, n_out, 1, w_q.dtype, jnp.dtype(out_dtype), num_cores, axis, waves, uv
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
+    if scaled:
+        w_uv_s2 = w_uv_scale.reshape(1, k).astype(jnp.float32)
+        return _call_uv_scaled_constrained(
+            call,
+            jnp.zeros((1,), jnp.int32),
+            rank.astype(jnp.int32),
+            x_lat,
+            w_uv,
+            w_uv_s2,
+            w_s2,
+            w_q[None],
+        )
     return _call_uv_constrained(
         call,
         jnp.zeros((1,), jnp.int32),

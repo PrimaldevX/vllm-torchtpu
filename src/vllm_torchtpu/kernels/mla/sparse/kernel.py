@@ -3987,6 +3987,7 @@ def prepare_outputs(
         "mixed_live_widths",
         "mixed_body_levers",
         "mixed_body_small_levers",
+        "mixed_body_small_max_tokens",
         "lse_in_kernel",
         "prologue_fault",
         "kv_write_fault",
@@ -4048,6 +4049,7 @@ def sparse_ragged_paged_attention(
     mixed_live_widths: tuple[int, ...] = (),
     mixed_body_levers: tuple[str, ...] = (),
     mixed_body_small_levers: tuple[str, ...] = (),
+    mixed_body_small_max_tokens: int = MIXED_BODY_MAX_SKIP_TOKENS,
     q_rope_table: jax.Array | None = None,
     lse_in_kernel: bool = False,
     prologue_fault: str | None = None,
@@ -4812,7 +4814,7 @@ def sparse_ragged_paged_attention(
                 ()
                 if group_tab is None
                 else mixed_body_levers
-                if q.shape[0] > MIXED_BODY_MAX_SKIP_TOKENS
+                if q.shape[0] > mixed_body_small_max_tokens
                 else mixed_body_small_levers
             ),
             row_levers=(

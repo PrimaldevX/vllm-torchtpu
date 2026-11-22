@@ -110,12 +110,19 @@ def max_rows() -> int:
     return envs.TPU_SMALL_ALL_REDUCE_MAX_ROWS or MAX_ROWS
 
 
+def fused_limit_m() -> int:
+    """The fused o_proj + all-reduce hard limit: 96 by default, 128 when opted in."""
+    if envs.TPU_FUSED_OPROJ_AR_ABOVE_96:
+        return fp8_oproj_all_reduce.EXTENDED_LIMIT_M
+    return fp8_oproj_all_reduce.LIMIT_M
+
+
 def fused_max_rows() -> int:
     """The fused o_proj + all-reduce row cap: TPU_FUSED_OPROJ_AR_MAX_ROWS, at most
     the kernel's limit."""
     return min(
         envs.TPU_FUSED_OPROJ_AR_MAX_ROWS or fp8_oproj_all_reduce.MAX_M,
-        fp8_oproj_all_reduce.LIMIT_M,
+        fused_limit_m(),
     )
 
 
@@ -218,6 +225,7 @@ def _build_matmul_all_reduce(mesh, waves: bool, max_m: int):
     rank int32 [1]) per core -> the sum over the cores of x @ w * scales, [rows, n]."""
     n = mesh.shape[EP_AXIS_NAME]
     spec = PartitionSpec(EP_AXIS_NAME)
+    limit_m = max(fp8_oproj_all_reduce.LIMIT_M, max_m)
 
     def body(x, w, w_s, rank):
         return fp8_oproj_all_reduce.fp8_matmul_all_reduce(
@@ -229,6 +237,7 @@ def _build_matmul_all_reduce(mesh, waves: bool, max_m: int):
             axis=EP_AXIS_NAME,
             waves=waves,
             max_m=max_m,
+            limit_m=limit_m,
         )
 
     def fn(x: jax.Array, w: jax.Array, w_s: jax.Array, rank: jax.Array) -> jax.Array:
@@ -255,6 +264,7 @@ def _build_uv_matmul_all_reduce(mesh, waves: bool, max_m: int):
     sum over the cores of bf16(per-head x_lat @ w_uv) @ w * scales, [rows, n]."""
     n = mesh.shape[EP_AXIS_NAME]
     spec = PartitionSpec(EP_AXIS_NAME)
+    limit_m = max(fp8_oproj_all_reduce.LIMIT_M, max_m)
 
     def body(x_lat, w_uv, w, w_s, rank):
         return fp8_oproj_all_reduce.fp8_uv_matmul_all_reduce(
@@ -268,6 +278,7 @@ def _build_uv_matmul_all_reduce(mesh, waves: bool, max_m: int):
             out_dtype=jax.numpy.bfloat16,
             waves=waves,
             max_m=max_m,
+            limit_m=limit_m,
         )
 
     def fn(
@@ -666,7 +677,7 @@ def row_parallel_or(x: torch.Tensor, layer) -> torch.Tensor:
             w, w_s = weights
             rows, k = x.shape
             if k == w.shape[0] and fp8_oproj_all_reduce.supports(
-                rows, k, w.shape[1], _CORES, fused_max_rows()
+                rows, k, w.shape[1], _CORES, fused_max_rows(), fused_limit_m()
             ):
                 return _MM_AR_OP(retain(x), w, w_s, _RANK)
     return layer(x)[0]
@@ -701,7 +712,14 @@ def uv_oproj_fits(rows, attn_layer, layer) -> bool:
     w, _ = weights
     heads, latent, _ = w_uv.shape
     return fp8_oproj_all_reduce.supports_uv(
-        rows, heads, latent, w.shape[0], w.shape[1], _CORES, fused_max_rows()
+        rows,
+        heads,
+        latent,
+        w.shape[0],
+        w.shape[1],
+        _CORES,
+        fused_max_rows(),
+        fused_limit_m(),
     )
 
 

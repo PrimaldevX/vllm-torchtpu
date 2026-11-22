@@ -127,10 +127,11 @@ def _single_pass_supported(
     vdim: int,
     mode: str,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    max_single_pass_tokens: int = MAX_SINGLE_PASS_TOKENS,
 ) -> bool:
     if (
         tokens < TILE_ROWS
-        or tokens > MAX_SINGLE_PASS_TOKENS
+        or tokens > max_single_pass_tokens
         or tokens % TILE_ROWS != 0
     ):
         return False
@@ -148,6 +149,7 @@ def combine_token_chunks(
     vdim: int,
     mode: str = "pairs",
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    max_single_pass_tokens: int = MAX_SINGLE_PASS_TOKENS,
 ) -> tuple[int, ...]:
     """Balanced ``16``-token chunk sizes for ``dcp_online_lse_combine``, or
     ``()`` when the geometry is unsupported or exceeds ``MAX_COMBINE_TOKENS``."""
@@ -176,6 +178,7 @@ def combine_token_chunks(
             vdim,
             mode,
             vmem_limit_bytes=vmem_limit_bytes,
+            max_single_pass_tokens=max_single_pass_tokens,
         ):
             q, r = divmod(tiles, num_chunks)
             return tuple(
@@ -221,6 +224,7 @@ def online_lse_combine_supported(
     vdim: int,
     mode: str = "pairs",
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    max_single_pass_tokens: int = MAX_SINGLE_PASS_TOKENS,
 ) -> bool:
     """Whether ``[tokens, num_heads, vdim]`` over ``num_cores`` ranks is valid
     for ``dcp_online_lse_combine`` in ``mode`` (``'pairs'`` or ``'flat'``)."""
@@ -232,6 +236,7 @@ def online_lse_combine_supported(
             vdim,
             mode=mode,
             vmem_limit_bytes=vmem_limit_bytes,
+            max_single_pass_tokens=max_single_pass_tokens,
         )
     )
 
@@ -930,6 +935,7 @@ def dcp_online_lse_combine(
     mode: str = "pairs",
     out_vmem: bool = True,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    max_single_pass_tokens: int = MAX_SINGLE_PASS_TOKENS,
     collective_id: int = COLLECTIVE_ID,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> jax.Array:
@@ -956,6 +962,7 @@ def dcp_online_lse_combine(
         (e.g. ``fp8_uv_oproj_all_reduce`` / ``fp8_oproj_all_reduce``) avoids an
         HBM round-trip. Multi-chunk steps write ``bf16[T, local, D]`` to HBM.
       vmem_limit_bytes: scoped VMEM limit for Mosaic compilation.
+      max_single_pass_tokens: largest ``T`` allowed in a single unchunked call.
       collective_id: base barrier semaphore ID (default ``21``).
       interpret: Pallas CPU interpret mode for unit testing.
     """
@@ -981,6 +988,7 @@ def dcp_online_lse_combine(
         vdim,
         mode=mode,
         vmem_limit_bytes=vmem_limit_bytes,
+        max_single_pass_tokens=max_single_pass_tokens,
     )
     if not chunks:
         raise ValueError(

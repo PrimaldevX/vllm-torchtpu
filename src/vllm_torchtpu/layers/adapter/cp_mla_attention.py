@@ -2059,7 +2059,7 @@ def prebuild_sized_merge(world: int) -> None:
     _SIZED_MERGE_OPS[world] = merge
 
 
-_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool], Any] = {}
+_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int], Any] = {}
 _DCP_CHIP_PAIRS_CACHE: dict[tuple, bool] = {}
 
 
@@ -2215,6 +2215,7 @@ def _ensure_online_lse_combine_op(
     )
     from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
     from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        MAX_SINGLE_PASS_TOKENS,
         dcp_online_lse_combine,
         online_lse_combine_supported,
     )
@@ -2224,6 +2225,10 @@ def _ensure_online_lse_combine_op(
     mesh = get_or_create_dcp_mesh()
     assert mesh.shape[DCP_AXIS_NAME] == world, (mesh.shape, world)
     mode = _resolve_online_combine_mode(mesh, group)
+    max_single_pass_tokens = (
+        envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS
+        or MAX_SINGLE_PASS_TOKENS
+    )
 
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
     assert len(lane_axes) <= 1, mesh.axis_names
@@ -2235,7 +2240,7 @@ def _ensure_online_lse_combine_op(
     if multi_lane and _DCP_LANE is None:
         _DCP_LANE = dcp_lane_operand(torch.device("tpu"))
 
-    key = (world, mode, use_live, out_vmem)
+    key = (world, mode, use_live, out_vmem, max_single_pass_tokens)
     cached = _ONLINE_COMBINE_OPS.get(key)
     if cached is not None:
         return cached
@@ -2245,7 +2250,14 @@ def _ensure_online_lse_combine_op(
     def _run_combine(o, lse_in, rank, lane=None, live=None):
         tokens, heads, vdim = o.shape
         lse_f32 = lse_in.astype(jnp.float32)
-        if not online_lse_combine_supported(tokens, heads, world, vdim, mode=mode):
+        if not online_lse_combine_supported(
+            tokens,
+            heads,
+            world,
+            vdim,
+            mode=mode,
+            max_single_pass_tokens=max_single_pass_tokens,
+        ):
             logger.warning_once(
                 "dcp_online_lse_combine unsupported at trace shape "
                 "(tokens=%d, heads=%d, world=%d, vdim=%d, mode=%s); "
@@ -2273,6 +2285,7 @@ def _ensure_online_lse_combine_op(
             lane=None if lane is None else jnp.reshape(lane, (1,)),
             live_tokens=None if live is None else jnp.reshape(live, (1,)),
             out_vmem=out_vmem,
+            max_single_pass_tokens=max_single_pass_tokens,
         )
 
     def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:

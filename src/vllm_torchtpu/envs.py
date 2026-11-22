@@ -395,6 +395,10 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VERIFY_TRIM: bool = False
     TPU_SAMPLER_VERIFY_TRIM_ROWS: list[int] = []
     VLLM_TPU_DECODE_SKIP_PROMPT_COPY: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64: bool = False
+    TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
+    TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
+    TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
 
 
 def _positive_int_list(env_name: str) -> list[int]:
@@ -2888,6 +2892,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # materializing lazily if a prompt-reading consumer later joins the batch.
     "VLLM_TPU_DECODE_SKIP_PROMPT_COPY": env_bool(
         "VLLM_TPU_DECODE_SKIP_PROMPT_COPY", default=False
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: also admit 112- and 128-row decode
+    # buckets on layers whose VMEM plan fits (default off keeps 16..96).
+    "TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64", default=False
+    ),
+    # With TPU_FUSED_OPROJ_AR: lift the 96-row hard cap on fp8_oproj_all_reduce /
+    # fp8_uv_oproj_all_reduce to 128 rows when TPU_FUSED_OPROJ_AR_MAX_ROWS > 96.
+    "TPU_FUSED_OPROJ_AR_ABOVE_96": env_bool(
+        "TPU_FUSED_OPROJ_AR_ABOVE_96", default=False
+    ),
+    # Override the 64-token cutoff up to which TPU_DCP_MLA_MIXED_BODY_SMALL
+    # applies on live-group DCP sparse MLA buckets (0 keeps 64).
+    "TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS", 0
+    ),
+    # Override the 96-token single-pass cap of TPU_DCP_ONLINE_LSE_COMBINE where
+    # the unchunked VMEM footprint still fits budget (0 keeps 96).
+    "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS": env_nonnegative_int(
+        "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS", 0
     ),
 }
 

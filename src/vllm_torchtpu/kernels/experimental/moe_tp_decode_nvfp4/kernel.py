@@ -53,6 +53,7 @@ from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
 FP4 = jnp.float4_e2m1fn
 ROW_BUCKETS = (16, 32, 48, 64, 80, 96)
+EXTENDED_ROW_BUCKETS = (*ROW_BUCKETS, 112, 128)
 _PACK4 = 8
 _Q_BLOCK = 512
 _H_ALIGN = 512
@@ -204,6 +205,7 @@ def can_use_moe_tp_decode_nvfp4(
     w2_n_chunk: int = _W2_N_CHUNK,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
+    row_buckets: tuple[int, ...] = ROW_BUCKETS,
 ) -> bool:
     """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel."""
     info = pltpu.get_tpu_info()
@@ -220,7 +222,7 @@ def can_use_moe_tp_decode_nvfp4(
     m, h = x.shape
     experts, i, out = w2.shape
     num_experts, shared_inter = scores.shape[1], shared_w2.shape[0]
-    if m not in ROW_BUCKETS or scores.shape != (m, num_experts):
+    if m not in row_buckets or scores.shape != (m, num_experts):
         return False
     if bias.shape != (num_experts,) or experts <= 0 or num_experts % experts:
         return False

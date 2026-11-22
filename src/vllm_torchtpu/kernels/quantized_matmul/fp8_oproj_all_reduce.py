@@ -46,19 +46,28 @@ MESH = pl.DeviceIdType.MESH
 COLLECTIVE_ID = 5
 LANES = 128
 MAX_M = 16
-# The largest block any caller may allow (VMEM: the 6 MB weight ring plus 16 receive
-# slots, W_UV and the output at 96 rows take ~10.8 MiB, matching small_all_reduce_op).
+# The largest block any caller may allow by default (VMEM: the 6 MB weight ring
+# plus receive slots, W_UV and the output fit through 96 rows on 16 cores and
+# through EXTENDED_LIMIT_M = 128 rows when explicitly opted in).
 LIMIT_M = 96
+EXTENDED_LIMIT_M = 128
 # (k, n) -> (tile, nbuf): fp8_skinny's measured o_proj ring ("n", 2048, 3).
 TUNED = {(1024, 6144): (2048, 3)}
 
 
-def supports(m: int, k: int, n: int, num_cores: int, max_m: int = MAX_M) -> bool:
+def supports(
+    m: int,
+    k: int,
+    n: int,
+    num_cores: int,
+    max_m: int = MAX_M,
+    limit_m: int = LIMIT_M,
+) -> bool:
     """Whether a [m, k] x [k, n] row-parallel block over num_cores ranks takes the
-    kernel: a measured (k, n), m <= max_m (16 unless the caller allows up to 96),
-    and owner chunks of whole lane groups."""
+    kernel: a measured (k, n), m <= max_m (16 unless the caller allows up to
+    limit_m), and owner chunks of whole lane groups."""
     return (
-        m <= min(max_m, LIMIT_M)
+        m <= min(max_m, limit_m)
         and (k, n) in TUNED
         and num_cores >= 2
         and n % num_cores == 0
@@ -299,7 +308,17 @@ def _call_constrained(call, idx, rank, x, w_s2, w_stack):
 
 
 def fp8_matmul_all_reduce_stacked(
-    x, w_stack, idx, w_s, rank, *, num_cores, axis, waves=False, max_m=MAX_M
+    x,
+    w_stack,
+    idx,
+    w_s,
+    rank,
+    *,
+    num_cores,
+    axis,
+    waves=False,
+    max_m=MAX_M,
+    limit_m=LIMIT_M,
 ):
     """sum over the num_cores ranks of mesh axis `axis` of
     fp8_skinny(x, w_stack[idx[0]], w_s), inside a shard_map over that axis.
@@ -309,7 +328,7 @@ def fp8_matmul_all_reduce_stacked(
     """
     m, k = x.shape
     n_stack, _, n_out = w_stack.shape
-    if not supports(m, k, n_out, num_cores, max_m):
+    if not supports(m, k, n_out, num_cores, max_m, limit_m):
         raise ValueError(
             f"[{m}, {k}] x [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )
@@ -321,7 +340,7 @@ def fp8_matmul_all_reduce_stacked(
 
 
 def fp8_matmul_all_reduce(
-    x, w_q, w_s, rank, *, num_cores, axis, waves=False, max_m=MAX_M
+    x, w_q, w_s, rank, *, num_cores, axis, waves=False, max_m=MAX_M, limit_m=LIMIT_M
 ):
     """`fp8_matmul_all_reduce_stacked` on one [k, n] weight."""
     return fp8_matmul_all_reduce_stacked(
@@ -334,15 +353,18 @@ def fp8_matmul_all_reduce(
         axis=axis,
         waves=waves,
         max_m=max_m,
+        limit_m=limit_m,
     )
 
 
-def supports_uv(m, heads, latent, k, n, num_cores, max_m=MAX_M) -> bool:
+def supports_uv(
+    m, heads, latent, k, n, num_cores, max_m=MAX_M, limit_m=LIMIT_M
+) -> bool:
     """Whether a latent [m, heads * latent] through W_UV [heads, latent, k / heads]
     into a [k, n] row-parallel block takes the kernel: `supports` for the block,
     and lane-aligned head slices on both sides."""
     return (
-        supports(m, k, n, num_cores, max_m)
+        supports(m, k, n, num_cores, max_m, limit_m)
         and heads > 0
         and k % heads == 0
         and latent % LANES == 0
@@ -364,7 +386,7 @@ def _call_uv_constrained(call, idx, rank, x_lat, w_uv, w_s2, w_stack):
 
 def fp8_uv_matmul_all_reduce(
     x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype, waves=False,
-    max_m=MAX_M,
+    max_m=MAX_M, limit_m=LIMIT_M,
 ):  # fmt: skip
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
     with v = the per-head bmm of x_lat [m, heads * latent] and w_uv [heads, latent,
@@ -375,7 +397,7 @@ def fp8_uv_matmul_all_reduce(
     k, n_out = w_q.shape
     if width != heads * latent or heads * v != k:
         raise ValueError(f"latent {x_lat.shape}, W_UV {w_uv.shape}, w {w_q.shape}")
-    if not supports_uv(m, heads, latent, k, n_out, num_cores, max_m):
+    if not supports_uv(m, heads, latent, k, n_out, num_cores, max_m, limit_m):
         raise ValueError(
             f"[{m}, {width}] -> [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )

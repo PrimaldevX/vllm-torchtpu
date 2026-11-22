@@ -72,6 +72,12 @@ class _OpStatics(fp8_decode._OpStatics):
     prefill_act_mode: prefill_nvfp4.ActMode = "w4a16"
     split_meta: bool = True
     w2_n_chunk: int = 2048
+    rows_above_64: bool = False
+
+
+def _row_buckets(rows_above_64: bool) -> tuple[int, ...]:
+    """Decode row buckets enabled for ``moe_tp_decode_nvfp4``."""
+    return kernel.EXTENDED_ROW_BUCKETS if rows_above_64 else kernel.ROW_BUCKETS
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -176,6 +182,8 @@ def _admit(
 
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
+    rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64)
+    row_buckets = _row_buckets(rows_above_64)
 
     def _can_use_admit(*args, topk: int, n_ranks: int) -> bool:
         return kernel.can_use_moe_tp_decode_nvfp4(
@@ -184,6 +192,7 @@ def _admit(
             n_ranks=n_ranks,
             ag_pairs=ag_pairs,
             exchange_pieces=exchange_pieces,
+            row_buckets=row_buckets,
         )
 
     def _build_statics(
@@ -219,9 +228,7 @@ def _admit(
             )
             if reason is None:
                 min_tokens = _PREFILL_MIN_TOKENS[cand_act_mode]
-                prefill_above = max(
-                    kernel.ROW_BUCKETS[-1], envs.bucket_gate_edge(min_tokens)
-                )
+                prefill_above = max(row_buckets[-1], envs.bucket_gate_edge(min_tokens))
                 prefill_act_mode = cand_act_mode
             else:
                 logger.warning_once(
@@ -242,6 +249,7 @@ def _admit(
             prefill_above=prefill_above,
             prefill_act_mode=prefill_act_mode,
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
+            rows_above_64=rows_above_64,
         )
 
     return fp8_decode._admit_common(
@@ -251,7 +259,7 @@ def _admit(
         accept_qm=_accept_qm,
         pre_check=_pre_check,
         get_scales=_get_scales,
-        row_buckets=kernel.ROW_BUCKETS,
+        row_buckets=row_buckets,
         can_use_fn=_can_use_admit,
         no_rows_msg=lambda w13, scales, shared: (
             f"the kernel admits no token count (w13 {list(w13.shape)} "
@@ -352,6 +360,7 @@ def _prefill_chain(
 
 def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     """Per-rank body under ``shard_map`` over ``axis``."""
+    row_buckets = _row_buckets(statics.rows_above_64)
 
     def _above(
         x,
@@ -427,17 +436,21 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         statics,
         n_ranks,
         axis,
-        row_buckets=kernel.ROW_BUCKETS,
-        can_use_fn=lambda x, scores, bias, *weights: kernel.can_use_moe_tp_decode_nvfp4(
-            x,
-            scores,
-            bias,
-            *weights,
-            topk=statics.topk,
-            n_ranks=n_ranks,
-            w2_n_chunk=statics.w2_n_chunk,
-            ag_pairs=statics.ag_pairs,
-            exchange_pieces=statics.exchange_pieces,
+        row_buckets=row_buckets,
+        can_use_fn=lambda x, scores, bias, *weights: (
+            x.shape[0] in row_buckets
+            and kernel.can_use_moe_tp_decode_nvfp4(
+                x,
+                scores,
+                bias,
+                *weights,
+                topk=statics.topk,
+                n_ranks=n_ranks,
+                w2_n_chunk=statics.w2_n_chunk,
+                ag_pairs=statics.ag_pairs,
+                exchange_pieces=statics.exchange_pieces,
+                row_buckets=row_buckets,
+            )
         ),
         decode_fn=lambda x, scores, bias, n_valid, rank, *weights_and_e0: (
             kernel.moe_tp_decode_nvfp4(

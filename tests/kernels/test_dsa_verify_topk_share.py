@@ -344,6 +344,53 @@ def test_helpers_compose_under_jit(on_8_devices):
     assert got["ok"], got
 
 
+def test_expand_rows_dcp_tpu7x_cost_analysis_no_scalar_spills():
+    """Deviceless ``tpu7x:2x2x1`` compilation check ensuring ``expand_rows_dcp``
+    stays vectorized (`bytes accessed < 20 MB` across `T = 64..128`, `k = 2048`)
+    rather than scalarizing into per-element 4 KB HBM gathers."""
+    script = """
+import jax
+import jax.numpy as jnp
+from jax.experimental import topologies
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import verify_share as vs
+
+topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1")
+mesh = Mesh(topo.devices, ("dcp",))
+sharded = NamedSharding(mesh, P("dcp"))
+rep = NamedSharding(mesh, P())
+
+for T, S in ((64, 16), (80, 20), (96, 24), (128, 32)):
+    C = vs.shared_row_count(T, S, 8, 256)
+    assert C is not None
+    @jax.jit
+    def fn(g, sl, cu, rid):
+        return vs.expand_rows_dcp(
+            g, sl, cu, mesh=mesh, axis_name="dcp",
+            num_tokens=T, dcp_size=8, interleave_size=64, num_new=3, rank_ids=rid,
+        )
+    comp = fn.trace(
+        jax.ShapeDtypeStruct((8 * C, 2048), jnp.int32, sharding=sharded),
+        jax.ShapeDtypeStruct((S,), jnp.int32, sharding=rep),
+        jax.ShapeDtypeStruct((S + 1,), jnp.int32, sharding=rep),
+        jax.ShapeDtypeStruct((8,), jnp.int32, sharding=sharded),
+    ).lower().compile()
+    ca = comp.cost_analysis()
+    d = ca[0] if isinstance(ca, list) else ca
+    bytes_acc = float(d["bytes accessed"])
+    assert bytes_acc < 20_000_000, f"T={T}: bytes accessed={bytes_acc} >= 20 MB"
+"""
+    env = dict(os.environ, JAX_PLATFORMS="cpu", PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+
+
 def _worker():
     import jax
     import jax.numpy as jnp

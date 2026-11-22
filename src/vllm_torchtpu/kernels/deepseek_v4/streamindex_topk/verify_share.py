@@ -166,13 +166,17 @@ def expand_rows(
     width = rows_c.shape[1]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
     total = cu_q_lens[-1]
-    req = jnp.searchsorted(cu_q_lens[1:], tok, side="right", method="compare_all")
+    req = jnp.sum((tok[:, None] >= cu_q_lens[None, 1:]).astype(jnp.int32), axis=1)
     req = jnp.minimum(req, num_seqs - 1).astype(jnp.int32)
     real = tok < total
-    start = cu_q_lens[req]
+    seq_iota = jnp.arange(num_seqs, dtype=jnp.int32)[None, :]
+    req_mask = req[:, None] == seq_iota
+    start = jnp.sum(jnp.where(req_mask, cu_q_lens[:-1][None, :], 0), axis=1)
+    end = jnp.sum(jnp.where(req_mask, cu_q_lens[1:][None, :], 0), axis=1)
+    seq_len_req = jnp.sum(jnp.where(req_mask, seq_lens[None, :], 0), axis=1)
     j = tok - start
-    q_len = cu_q_lens[req + 1] - start
-    p0 = seq_lens[req] - q_len
+    q_len = end - start
+    p0 = seq_len_req - q_len
     rows = jnp.where(real[:, None], jnp.take(rows_c, req, axis=0), -1)
     if num_new <= 0:
         return rows.astype(rows_c.dtype)
@@ -196,9 +200,11 @@ def expand_rows(
     pick = owned[:, :, None] & (order[:, :, None] == m[None, None, :])
     packed = jnp.sum(jnp.where(pick, local[:, :, None], 0), axis=1)
     rel = jnp.arange(width, dtype=jnp.int32)[None, :] - first_slot[:, None]
-    take = (rel >= 0) & (rel < num_add[:, None])
-    new = jnp.take_along_axis(packed, jnp.clip(rel, 0, num_new - 1), axis=1)
-    return jnp.where(take, new, rows).astype(rows_c.dtype)
+    out = rows
+    for c in range(num_new):
+        val_c = jnp.broadcast_to(packed[:, c : c + 1], (num_tokens, width))
+        out = jnp.where((rel == c) & (c < num_add[:, None]), val_c, out)
+    return out.astype(rows_c.dtype)
 
 
 def expand_rows_dcp(

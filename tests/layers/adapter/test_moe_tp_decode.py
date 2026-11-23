@@ -331,7 +331,10 @@ def test_arming_moves_shared_expert_scale_and_all_reduce_into_the_op(harness):
     assert torch.equal(sibling(hidden_states=x, router_logits=x), sibling_before)
     assert sibling_shared.calls == calls + 1 and harness.all_reduces == 2
     assert "armed 2/3 target and 1/1 drafter" in harness.logs[-1]
-    assert "kernel token counts [16, 32, 64]" in harness.logs[-1]
+    assert (
+        "kernel token counts [16, 32, 64, 80, 96, 112, 128, 160, 192]"
+        in harness.logs[-1]
+    )
     assert "routing is not sigmoid" in harness.logs[-1]
 
 
@@ -468,7 +471,10 @@ def test_arms_an_expert_range_on_ep_by_tp_weights(harness, ep_size, tp_size, ep_
     assert harness.statics[0].use_ep
     assert layer._moe_tp_decode_e0.tolist() == [[ep_rank * E]]
     assert layer._moe_tp_decode_e0.dtype == torch.int32
-    assert "kernel token counts [16, 32, 64]" in harness.logs[-1]
+    assert (
+        "kernel token counts [16, 32, 64, 80, 96, 112, 128, 160, 192]"
+        in harness.logs[-1]
+    )
 
     x = _x()
     out = runner(hidden_states=x, router_logits=x)
@@ -585,16 +591,22 @@ def test_kernel_rows(n, pad_rows, want):
 
 
 @pytest.mark.parametrize(
-    ("tokens", "n_valid", "pad_rows", "want"),
+    ("tokens", "n_valid", "pad_rows", "incumbent_max_rows", "rg_min_rows", "want"),
     [
-        (48, 36, True, ("kernel", 64, 36)),
-        (48, 36, False, ("chain", 48)),
-        (8, 5, False, ("kernel", 16, 5)),
-        (32, 30, True, ("kernel", 32, 30)),
+        (48, 36, True, 0, 0, ("kernel", 64, 36)),
+        (48, 36, False, 0, 0, ("chain", 48)),
+        (8, 5, False, 0, 0, ("kernel", 16, 5)),
+        (32, 30, True, 0, 0, ("kernel", 32, 30)),
+        # TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS caps the padded size too.
+        (48, 36, True, 64, 0, ("kernel", 64, 36)),
+        (48, 36, True, 32, 0, ("chain", 48)),
+        (8, 5, False, 16, 0, ("kernel", 16, 5)),
+        # Padded bucket above rg_min_rows uses the row-gathered kernel.
+        (88, 84, True, 80, 96, ("rg", 96, 84)),
     ],
 )
 def test_op_body_pads_a_call_between_kernel_sizes(
-    monkeypatch, tokens, n_valid, pad_rows, want
+    monkeypatch, tokens, n_valid, pad_rows, incumbent_max_rows, rg_min_rows, want
 ):
     import jax
     import jax.numpy as jnp
@@ -608,6 +620,13 @@ def test_op_body_pads_a_call_between_kernel_sizes(
             x.dtype
         )
 
+    def fake_rg(x, scores, bias, n_valid, *args, **kwargs):
+        calls.append(("rg", x.shape[0]))
+        valid = jnp.arange(x.shape[0])[:, None] < n_valid
+        return jnp.where(valid, x * 3 + jnp.arange(x.shape[0])[:, None], 0).astype(
+            x.dtype
+        )
+
     def fake_chain(x, scores, bias, is_pad, *args):
         calls.append(("chain", x.shape[0]))
         return jnp.where(is_pad[:, None], 0, 1).astype(x.dtype) * jnp.ones_like(x)
@@ -616,16 +635,25 @@ def test_op_body_pads_a_call_between_kernel_sizes(
     monkeypatch.setattr(
         moe_tp_decode.kernel,
         "can_use_moe_tp_decode",
-        lambda x, *a, **k: x.shape[0] in moe_tp_decode.kernel.ROW_BUCKETS,
+        lambda x, *a, **k: x.shape[0] in moe_tp_decode.kernel.row_buckets(),
     )
     monkeypatch.setattr(moe_tp_decode.kernel, "moe_tp_decode", fake_kernel)
+    monkeypatch.setattr(
+        moe_tp_decode.kernel_rg,
+        "can_use_moe_tp_decode_rg",
+        lambda x, *a, **k: x.shape[0] in moe_tp_decode.kernel.row_buckets(),
+    )
+    monkeypatch.setattr(moe_tp_decode.kernel_rg, "moe_tp_decode_rg", fake_rg)
     statics = moe_tp_decode._OpStatics(
         topk=TOPK,
         routed_scale=ROUTED_SCALE,
         activation="silu",
         use_sparse_core=False,
         onehot_threshold=0,
+        fast=True,
         pad_rows=pad_rows,
+        incumbent_max_rows=incumbent_max_rows,
+        rg_min_rows=rg_min_rows,
     )
     body = moe_tp_decode._op_body(statics, n_ranks=2, axis="d")
     f32, f8 = jnp.float32, jnp.float8_e4m3fn
@@ -651,13 +679,139 @@ def test_op_body_pads_a_call_between_kernel_sizes(
     out = jax.vmap(body, axis_name="d")(*stacked)
     assert out.shape == (2, tokens, H)
     rows = jnp.arange(tokens)[:, None]
-    if want[0] == "kernel":
+    if want[0] in ("kernel", "rg"):
         assert calls == [want[:2]]
         expected = jnp.where(rows < n_valid, x * 3 + rows, 0).astype(x.dtype)
     else:
         assert calls == [want]
         expected = jnp.where(rows < n_valid, 2.0, 0.0).astype(x.dtype)
     assert bool(jnp.all(out == expected[None]))
+
+
+@pytest.mark.parametrize(
+    ("tokens", "rg_min_rows", "incumbent_max_rows", "want"),
+    [
+        (128, 96, 64, "rg"),
+        (64, 96, 64, "kernel"),
+        (128, 0, 64, "chain"),
+        (128, 0, 0, "kernel"),
+    ],
+)
+def test_op_body_picks_the_row_gathered_kernel(
+    monkeypatch, tokens, rg_min_rows, incumbent_max_rows, want
+):
+    import jax
+    import jax.numpy as jnp
+
+    calls = []
+
+    def fake(name, value):
+        def run(x, *args, **kwargs):
+            calls.append(name)
+            return jnp.full_like(x, value)
+
+        return run
+
+    monkeypatch.setattr(moe_tp_decode, "_tp_chain", fake("chain", 1))
+    monkeypatch.setattr(
+        moe_tp_decode.kernel, "can_use_moe_tp_decode", lambda *a, **k: True
+    )
+    monkeypatch.setattr(moe_tp_decode.kernel, "moe_tp_decode", fake("kernel", 3))
+    monkeypatch.setattr(
+        moe_tp_decode.kernel_rg, "can_use_moe_tp_decode_rg", lambda *a, **k: True
+    )
+    monkeypatch.setattr(moe_tp_decode.kernel_rg, "moe_tp_decode_rg", fake("rg", 5))
+    statics = moe_tp_decode._OpStatics(
+        topk=TOPK,
+        routed_scale=ROUTED_SCALE,
+        activation="silu",
+        use_sparse_core=False,
+        onehot_threshold=0,
+        fast=True,
+        rg_min_rows=rg_min_rows,
+        incumbent_max_rows=incumbent_max_rows,
+    )
+    body = moe_tp_decode._op_body(statics, n_ranks=2, axis="d")
+    f32, f8 = jnp.float32, jnp.float8_e4m3fn
+    operands = (
+        jnp.zeros((tokens, H), jnp.bfloat16),
+        jnp.zeros((tokens, E), f32),
+        jnp.zeros((E,), f32),
+        jnp.zeros((tokens,), jnp.bool_),
+        jnp.zeros((E, H, 2 * INTER), f8),
+        jnp.zeros((E, INTER, H), f8),
+        jnp.zeros((E, 1, 1, 2 * INTER), f32),
+        jnp.zeros((E, 1, 1, H), f32),
+        jnp.zeros((H, 2 * FS), f8),
+        jnp.zeros((2 * FS,), f32),
+        jnp.zeros((FS, H), f8),
+        jnp.zeros((H,), f32),
+        jnp.zeros((1, 1), jnp.int32),
+        jnp.zeros((1, 1), jnp.int32),
+    )
+    stacked = [jnp.stack([a, a]) for a in operands]
+    jax.vmap(body, axis_name="d")(*stacked)
+    assert calls == [want]
+
+
+@pytest.mark.parametrize(("ag_pairs", "pieces"), [(0, 0), (96, 96), (16, 0)])
+def test_op_body_passes_the_all_reduce_options_to_the_row_gathered_kernel(
+    monkeypatch, ag_pairs, pieces
+):
+    import jax
+    import jax.numpy as jnp
+
+    calls = []
+    admit_calls = []
+
+    def fake_can_use(x, *args, **kwargs):
+        admit_calls.append((x.shape[0], kwargs["ag_pairs"], kwargs["exchange_pieces"]))
+        return True
+
+    def fake_rg(x, *args, **kwargs):
+        calls.append((x.shape[0], kwargs["ag_pairs"], kwargs["exchange_pieces"]))
+        return jnp.ones_like(x)
+
+    monkeypatch.setattr(
+        moe_tp_decode.kernel_rg, "can_use_moe_tp_decode_rg", fake_can_use
+    )
+    monkeypatch.setattr(moe_tp_decode.kernel_rg, "moe_tp_decode_rg", fake_rg)
+    statics = moe_tp_decode._OpStatics(
+        topk=TOPK,
+        routed_scale=ROUTED_SCALE,
+        activation="silu",
+        use_sparse_core=False,
+        onehot_threshold=0,
+        fast=True,
+        rg_min_rows=96,
+        ag_pairs=ag_pairs,
+        exchange_pieces=pieces,
+    )
+    body = moe_tp_decode._op_body(statics, n_ranks=2, axis="d")
+    f32, f8 = jnp.float32, jnp.float8_e4m3fn
+    tokens = 96
+    operands = (
+        jnp.zeros((tokens, H), jnp.bfloat16),
+        jnp.zeros((tokens, E), f32),
+        jnp.zeros((E,), f32),
+        jnp.zeros((tokens,), jnp.bool_),
+        jnp.zeros((E, H, 2 * INTER), f8),
+        jnp.zeros((E, INTER, H), f8),
+        jnp.zeros((E, 1, 1, 2 * INTER), f32),
+        jnp.zeros((E, 1, 1, H), f32),
+        jnp.zeros((H, 2 * FS), f8),
+        jnp.zeros((2 * FS,), f32),
+        jnp.zeros((FS, H), f8),
+        jnp.zeros((H,), f32),
+        jnp.zeros((1, 1), jnp.int32),
+        jnp.zeros((1, 1), jnp.int32),
+    )
+    stacked = [jnp.stack([a, a]) for a in operands]
+    out = jax.vmap(body, axis_name="d")(*stacked)
+    # The kernel's output is already all-reduced: no psum on top.
+    assert bool(jnp.all(out == 1))
+    assert admit_calls == [(tokens, ag_pairs, pieces)]
+    assert calls == [(tokens, ag_pairs, pieces)]
 
 
 @pytest.mark.parametrize(
@@ -925,12 +1079,14 @@ def test_get_op_builds_the_ep_split_body_for_an_ep_layer(
     import numpy as np
 
     statics, mesh = _ep_statics(True), _OpMesh()
+    monkeypatch.setattr(envs, "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER", True)
     monkeypatch.setattr(
         moe_tp_decode, "_EP_SCATTER_PLACES", {mesh: _PLACES} if sliced else {}
     )
     moe_tp_decode._get_op(mesh, statics, split=True)
-    [(kind, (*args, rs_table))] = built_bodies
+    [(kind, (*args, rs_table, ag_table, gather_fp8))] = built_bodies
     assert (kind, args) == ("_ep_split_body", [statics, 16, "ep"])
+    assert ag_table is None and gather_fp8 is False
     if sliced:
         want = moe_tp_decode.rotated_collectives.peer_table(_PLACES, "reduce_scatter")
         np.testing.assert_array_equal(rs_table, want)
@@ -1415,14 +1571,14 @@ def test_packed_fp4_tp_arms_and_dispatches_to_fused_kernel(harness, monkeypatch)
     assert fallback_calls == [(256, jnp.float4_e2m1fn)]
 
 
-
 def test_ep_rotated_gather_matches_gather_rows_on_16_devices():
     import jax
     import jax.numpy as jnp
     import numpy as np
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
     from jax.experimental.pallas import tpu as pltpu
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
 
     from vllm_torchtpu.kernels.experimental import rotated_collectives as rc
     from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
@@ -1457,7 +1613,12 @@ def test_ep_rotated_gather_matches_gather_rows_on_16_devices():
             gx, gr = moe_tp_decode._ep_rotated_gather(
                 x, raw, rank, ag_table, "d", 16, fp8
             )
-            return gx[None], gr[None], gather_rows(x, "d")[None], gather_rows(raw, "d")[None]
+            return (
+                gx[None],
+                gr[None],
+                gather_rows(x, "d")[None],
+                gather_rows(raw, "d")[None],
+            )
 
         args = [
             jax.device_put(jnp.asarray(a), sharding)
@@ -1573,5 +1734,3 @@ def test_ep_rotated_gather_and_scatter_match_xla_on_8_devices():
             a, b = gx.astype(np.float32).reshape(-1), rx.astype(np.float32).reshape(-1)
             cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
             assert cos > 0.999
-
-

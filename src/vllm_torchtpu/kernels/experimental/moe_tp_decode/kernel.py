@@ -156,6 +156,15 @@ def exact_in_bf16(value: float) -> bool:
     return float(rounded) == float(value)
 
 
+def row_buckets() -> tuple[int, ...]:
+    """ROW_BUCKETS plus TPU_MOE_TP_DECODE_EXTRA_ROWS (multiples of 16). Each
+    is still subject to can_use_moe_tp_decode's shape and VMEM checks."""
+    from vllm_torchtpu import envs
+
+    extra = {r for r in envs.TPU_MOE_TP_DECODE_EXTRA_ROWS if r > 0 and r % 16 == 0}
+    return tuple(sorted(set(ROW_BUCKETS) | extra))
+
+
 def _split_meta():
     """TPU_MOE_TP_DECODE_SPLIT_META: n_valid / rank / e0 as [1] operands."""
     from vllm_torchtpu import envs
@@ -208,7 +217,7 @@ def _vmem_plan(
     s1_blocks=1,
 ):
     """(need_bytes, vmem_limit_bytes), or None if the limit would exceed
-    VMEM_FRACTION of the capacity. Whole-array blocks (grid=()), tiles padded.
+    _vmem_fraction() of the capacity. Whole-array blocks (grid=()), tiles padded.
     `i` is the ring item's column count (_i_chunk of the rank's I)."""
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
@@ -245,9 +254,18 @@ def _vmem_plan(
     )
     need = fixed + _NUM_BUFFERS * slot + all_reduce.vmem_bytes(spec, info)
     limit = int(need * VMEM_HEADROOM)
-    if limit > int(info.vmem_capacity_bytes * VMEM_FRACTION):
+    if limit > int(info.vmem_capacity_bytes * _vmem_fraction()):
         return None
     return need, min(limit, info.vmem_capacity_bytes)
+
+
+def _vmem_fraction() -> float:
+    """TPU_MOE_TP_DECODE_VMEM_FRACTION: the share of VMEM the plan's limit may
+    take (default VMEM_FRACTION). Only admission moves with it; the limit of a
+    plan it admits is need x VMEM_HEADROOM either way."""
+    from vllm_torchtpu import envs
+
+    return float(envs.TPU_MOE_TP_DECODE_VMEM_FRACTION)
 
 
 def kernel_name(
@@ -336,7 +354,7 @@ def can_use_moe_tp_decode(
     experts, i_packed, out = w2.shape
     i = i_packed * pack
     num_experts, shared_inter = scores.shape[1], shared_w2.shape[0]
-    if m not in ROW_BUCKETS or scores.shape != (m, num_experts):
+    if m not in row_buckets() or scores.shape != (m, num_experts):
         return False
     # This rank's experts are a linear block of the router's num_experts
     # (experts == num_experts under plain TP).
@@ -655,9 +673,7 @@ def _kernel(
     e0 = meta_ref[2]
     from jax._src import config as _jax_config
 
-    interp_cfg = getattr(
-        _jax_config, "pallas_tpu_interpret_mode_context_manager", None
-    )
+    interp_cfg = getattr(_jax_config, "pallas_tpu_interpret_mode_context_manager", None)
     interpret = packed_fp4 and interp_cfg is not None and interp_cfg.value is not None
     w1_f4_ref = (
         w1_ref.bitcast(jnp.float4_e2m1fn) if packed_fp4 and not interpret else None
@@ -1253,9 +1269,7 @@ def moe_tp_decode(
         weights = tuple(
             pltpu.with_memory_space_constraint(w, pltpu.HBM) for w in weights
         )
-    s1_scr_shape = (
-        (nb, s1_blocks, 1, 2 * ic) if s1_blocks > 1 else (nb, 1, 2 * ic)
-    )
+    s1_scr_shape = (nb, s1_blocks, 1, 2 * ic) if s1_blocks > 1 else (nb, 1, 2 * ic)
     return pl.pallas_call(
         functools.partial(
             _split_entry if split else _kernel,

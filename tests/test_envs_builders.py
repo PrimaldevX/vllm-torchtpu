@@ -248,6 +248,11 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("TORCH_TPU_MP_RENDEZVOUS_PORT", None),
         ("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", ""),
         ("SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES", None),
+        ("TPU_MOE_TP_DECODE_EXTRA_ROWS", []),
+        ("TPU_MOE_TP_DECODE_VMEM_FRACTION", 0.75),
+        ("TPU_MOE_TP_DECODE_RG_MIN_ROWS", 0),
+        ("TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS", 0),
+        ("TPU_MOE_TP_DECODE_RG_VMEM_HEADROOM", 1.25),
     ],
 )
 def test_migrated_knob_defaults(monkeypatch, name, expected):

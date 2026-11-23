@@ -5062,7 +5062,11 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
         built_jax_ops.append((tag, split, prequant))
 
         def _op_callable(*args):
-            return ("split_out", prequant, args) if split else ("unsplit_out", prequant, args)
+            return (
+                ("split_out", prequant, args)
+                if split
+                else ("unsplit_out", prequant, args)
+            )
 
         cache[key] = _op_callable
         return _op_callable
@@ -5248,6 +5252,8 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
 
     def _build_backbone(runner_moe):
         mla = mla_cls.__new__(mla_cls)
+        if isinstance(mla, t.nn.Module):
+            t.nn.Module.__init__(mla)
         mla.q_lora_rank = 1536
         mla.kimi_preprocess = None
         mla.g_proj = None
@@ -5255,6 +5261,7 @@ def test_arm_token_split_op_and_prefill_token_split_integration(monkeypatch):
         mla.o_proj = SimpleNamespace(bias=None, input_is_parallel=True)
 
         attn = dsv2_mod.DeepseekV2MLAAttention.__new__(dsv2_mod.DeepseekV2MLAAttention)
+        t.nn.Module.__init__(attn)
         attn.mla_attn = mla
 
         moe_mlp = dsv2_mod.DeepseekV2MoE.__new__(dsv2_mod.DeepseekV2MoE)

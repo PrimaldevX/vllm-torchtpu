@@ -139,6 +139,11 @@ if TYPE_CHECKING:
     TPU_MOE_GMM_ONE_STREAM: bool = False
     USE_MOE_TP_DECODE_KERNEL: bool = False
     TPU_MOE_TP_DECODE_FAST: bool = True
+    TPU_MOE_TP_DECODE_EXTRA_ROWS: list[int] = []
+    TPU_MOE_TP_DECODE_VMEM_FRACTION: float = 0.75
+    TPU_MOE_TP_DECODE_RG_MIN_ROWS: int = 0
+    TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS: int = 0
+    TPU_MOE_TP_DECODE_RG_VMEM_HEADROOM: float = 1.25
     TPU_MOE_TP_DECODE_SPLIT_META: bool = True
     TPU_MOE_TP_DECODE_SHARED_META: bool = True
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
@@ -1342,9 +1347,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # requantize each RoutedExperts layer's weights as soon as all of its
     # staged parameters land during checkpoint streaming, so FP8 expert weights
     # never accumulate across all layers in HBM on 4-chip (8-TC) slices.
-    "VLLM_TPU_MOE_EARLY_REQUANT": env_optional_bool(
-        "VLLM_TPU_MOE_EARLY_REQUANT"
-    ),
+    "VLLM_TPU_MOE_EARLY_REQUANT": env_optional_bool("VLLM_TPU_MOE_EARLY_REQUANT"),
     # TPU unified block-pool cache layout. Tri-state: an explicit 0/1 always
     # wins; unset defers to
     # platforms.tpu_block_size_utils.unified_kv_layout_enabled, which selects
@@ -1561,6 +1564,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # issued after the compaction instead of inside it, and a ring loop without
     # conditional DMAs or a stale matmul. Default on.
     "TPU_MOE_TP_DECODE_FAST": env_bool("TPU_MOE_TP_DECODE_FAST", True),
+    # moe_tp_decode: additional decode row counts (multiples of 16) to admit
+    # beyond ROW_BUCKETS, e.g. "224". Each must still fit the kernel's shape and
+    # VMEM checks.
+    "TPU_MOE_TP_DECODE_EXTRA_ROWS": lambda: [
+        int(v)
+        for v in os.getenv("TPU_MOE_TP_DECODE_EXTRA_ROWS", "").split(",")
+        if v.strip()
+    ],
+    # moe_tp_decode: the share of VMEM a row count's plan may take to be
+    # admitted. The row-gathered kernel needs 1.0 at 96-192 rows.
+    "TPU_MOE_TP_DECODE_VMEM_FRACTION": env_float(
+        "TPU_MOE_TP_DECODE_VMEM_FRACTION", 0.75
+    ),
+    # moe_tp_decode: row counts from this up run the row-gathered kernel
+    # (fast schedule only; the incumbent's output bits). 0 (default) = off.
+    "TPU_MOE_TP_DECODE_RG_MIN_ROWS": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_RG_MIN_ROWS", 0
+    ),
+    # moe_tp_decode: run the incumbent kernel only up to this many rows; larger
+    # counts the row-gathered kernel does not take run the usual path. 0
+    # (default) = no cap.
+    "TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS", 0
+    ),
+    # moe_tp_decode row-gathered kernel: the factor on its estimated VMEM need
+    # for admission and the compile limit (kernel.VMEM_HEADROOM by default).
+    # 1.15 admits 224 rows at GLM-5.2 EP16.
+    "TPU_MOE_TP_DECODE_RG_VMEM_HEADROOM": env_float(
+        "TPU_MOE_TP_DECODE_RG_VMEM_HEADROOM", 1.25
+    ),
     # moe_tp_decode: pass n_valid, rank and the expert offset as three [1]
     # scalar operands instead of one stacked int32[3] (one XLA fusion per MoE
     # layer, ~0.6 us in situ). Exact.
@@ -2371,9 +2404,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # > 0, allow admitting the next waiting long prefill in the same step when
     # a running long prefill finishes its final chunk mid-step and short
     # waiting prompts do not fill the remaining step token budget.
-    "TPU_PREFIX_AWARE_STEP_FILL": env_bool(
-        "TPU_PREFIX_AWARE_STEP_FILL", default=False
-    ),
+    "TPU_PREFIX_AWARE_STEP_FILL": env_bool("TPU_PREFIX_AWARE_STEP_FILL", default=False),
     # Offload tier: serve the whole tier hit when no KV cache group is
     # annotated as an MTP/EAGLE drafter group. The pinned vLLM then flags every
     # group as a drafter group and pops the last chunk of every tier hit (vLLM

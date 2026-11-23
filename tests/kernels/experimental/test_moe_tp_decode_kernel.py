@@ -319,6 +319,158 @@ def test_admits_the_decode_buckets_at_glm52_shapes(monkeypatch, rows, admitted):
     assert kernel.can_use_moe_tp_decode(*shapes, topk=8, n_ranks=N_RANKS) is admitted
 
 
+def test_extra_rows_add_decode_buckets(monkeypatch):
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_EXTRA_ROWS", "96,150,224")
+    assert kernel.row_buckets() == (16, 32, 64, 80, 96, 112, 128, 160, 192, 224)
+
+
+@pytest.mark.parametrize(
+    "rows, admitted",
+    [(96, True), (128, True), (160, True), (192, True), (224, False)],
+)
+def test_row_gathered_admits_at_glm52_ep16_shapes(monkeypatch, rows, admitted):
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import kernel_rg
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_EXTRA_ROWS", "224")
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_VMEM_FRACTION", "1.0")
+    shapes = _shapes(rows, 6144, 16, 2048, 128, score_experts=256)
+    got = kernel_rg.can_use_moe_tp_decode_rg(
+        *shapes, topk=8, n_ranks=N_RANKS, ag_pairs=96, exchange_pieces=96
+    )
+    assert got is admitted
+    # Packed FP4 (uint8) routed weights are served by their own kernel, never kernel_rg.
+    fp4_shapes = list(shapes)
+    fp4_shapes[3] = jax.ShapeDtypeStruct((16, 3072, 4096), jnp.uint8)
+    fp4_shapes[4] = jax.ShapeDtypeStruct((16, 1024, 6144), jnp.uint8)
+    assert not kernel_rg.can_use_moe_tp_decode_rg(*fp4_shapes, topk=8, n_ranks=N_RANKS)
+    # Odd rank counts cannot use chip-pair all-gather when ag_pairs <= rows.
+    assert not kernel_rg.can_use_moe_tp_decode_rg(
+        *_shapes(96, 3840, 16, 2048, 128, score_experts=240),
+        topk=8,
+        n_ranks=15,
+        ag_pairs=96,
+    )
+
+
+def test_row_gathered_vmem_headroom_admits_224_rows(monkeypatch):
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import kernel_rg
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_EXTRA_ROWS", "224")
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_VMEM_FRACTION", "1.0")
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_RG_VMEM_HEADROOM", "1.15")
+    shapes = _shapes(224, 6144, 16, 2048, 128, score_experts=256)
+    assert kernel_rg.can_use_moe_tp_decode_rg(*shapes, topk=8, n_ranks=N_RANKS)
+
+
+@pytest.mark.parametrize(
+    ("ag_pairs", "pieces", "suffix"),
+    [(0, 0, ""), (96, 96, "-pairs_160-pieces_160"), (16, 0, "-pairs_16")],
+)
+def test_row_gathered_kernel_takes_chip_pairs_and_pieces(
+    monkeypatch, ag_pairs, pieces, suffix
+):
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import kernel_rg
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_VMEM_FRACTION", "1.0")
+    m, h = 160, GLM52_TP16["h"]
+    shapes = _shapes(m, h, 16, 2048, 128, score_experts=256)
+    x, scores, bias, *weights = (jnp.zeros(s.shape, s.dtype) for s in shapes)
+    run = jax.jit(
+        lambda *a: kernel_rg.moe_tp_decode_rg(
+            *a,
+            routed_scale=ROUTED_SCALE,
+            topk=8,
+            n_ranks=N_RANKS,
+            ag_pairs=ag_pairs,
+            exchange_pieces=pieces,
+        )
+    )
+    text = str(jax.make_jaxpr(run)(x, scores, bias, m, 3, *weights, 48))
+    served = kernel_rg.kernel_name(16, m, h, 2048, 128, N_RANKS, 256)
+    assert f"{served}{suffix}" in text
+    assert ("-pairs_" in text) == bool(ag_pairs)
+    assert ("-pieces_" in text) == bool(pieces)
+
+
+@pytest.mark.parametrize("rows", [96, 128, 160, 192])
+def test_row_gathered_tpu7x_lowering(monkeypatch, rows):
+    from jax.sharding import (
+        AbstractDevice,
+        AbstractMesh,
+        NamedSharding,
+        use_abstract_mesh,
+    )
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import kernel_rg
+
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_VMEM_FRACTION", "1.0")
+    tpu7x_dev = AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
+    amesh = AbstractMesh((N_RANKS,), ("d",), abstract_device=tpu7x_dev)
+    h, e_loc, i, fs, e_tot = GLM52_TP16["h"], 16, 2048, 128, 256
+    with use_abstract_mesh(amesh):
+        assert kernel_rg.can_use_moe_tp_decode_rg(
+            *_shapes(rows, h, e_loc, i, fs, score_experts=e_tot),
+            topk=8,
+            n_ranks=N_RANKS,
+            ag_pairs=96,
+            exchange_pieces=96,
+        )
+        sh_d, sh_r = NamedSharding(amesh, P("d")), NamedSharding(amesh, P())
+        specs = (P("d"), P("d"), P(), P(), P("d"), P("d")) + (P("d"),) * 8
+
+        def lower_body(x, s, b, nv, rk, e0, *w):
+            return kernel_rg.moe_tp_decode_rg(
+                x,
+                s,
+                b,
+                nv[0],
+                rk.reshape(()),
+                *w,
+                e0.reshape(()),
+                routed_scale=ROUTED_SCALE,
+                topk=8,
+                n_ranks=N_RANKS,
+                hbm_operands=True,
+                ag_pairs=96,
+                exchange_pieces=96,
+            )
+
+        fn = jax.jit(
+            jax.shard_map(
+                lower_body,
+                mesh=amesh,
+                in_specs=specs,
+                out_specs=P("d"),
+                check_vma=False,
+            ),
+            out_shardings=sh_d,
+        )
+        l_args = (
+            jax.ShapeDtypeStruct((N_RANKS * rows, h), BF16, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * rows, e_tot), F32, sharding=sh_d),
+            jax.ShapeDtypeStruct((e_tot,), F32, sharding=sh_r),
+            jax.ShapeDtypeStruct((1,), jnp.int32, sharding=sh_r),
+            jax.ShapeDtypeStruct((N_RANKS, 1), jnp.int32, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS, 1), jnp.int32, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * e_loc, h, 2 * i), F8, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * e_loc, i, h), F8, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * e_loc, 1, 1, 2 * i), F32, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * e_loc, 1, 1, h), F32, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * h, 2 * fs), F8, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * 2 * fs,), F32, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * fs, h), F8, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * h,), F32, sharding=sh_d),
+        )
+        mlir = fn.trace(*l_args).lower(lowering_platforms=("tpu",)).as_text()
+        assert "tpu_custom_call" in mlir
+        assert f"-rg32-e_16-m_{rows}-" in mlir
+        assert f"-pairs_{rows}-pieces_{rows}" in mlir
+
+
 @pytest.mark.parametrize(
     "info, shapes, n_ranks",
     [
@@ -776,8 +928,10 @@ def test_packed_fp4_admission_tpu7x_lowering_and_interpret(monkeypatch):
         AbstractMesh,
         Mesh,
         NamedSharding,
-        PartitionSpec as P,
         use_abstract_mesh,
+    )
+    from jax.sharding import (
+        PartitionSpec as P,
     )
 
     from vllm_torchtpu.layers.core.fused_moe_gmm import quantize_to_native_fp4_kmajor
@@ -823,7 +977,11 @@ def test_packed_fp4_admission_tpu7x_lowering_and_interpret(monkeypatch):
 
         fn = jax.jit(
             jax.shard_map(
-                lower_body, mesh=amesh, in_specs=specs, out_specs=P("d"), check_vma=False
+                lower_body,
+                mesh=amesh,
+                in_specs=specs,
+                out_specs=P("d"),
+                check_vma=False,
             ),
             out_shardings=sh_d,
         )
@@ -844,16 +1002,10 @@ def test_packed_fp4_admission_tpu7x_lowering_and_interpret(monkeypatch):
                 F32,
                 sharding=sh_d,
             ),
-            jax.ShapeDtypeStruct(
-                (N_RANKS * c["e"], 1, 1, c["h"]), F32, sharding=sh_d
-            ),
-            jax.ShapeDtypeStruct(
-                (N_RANKS * c["h"], 2 * c["fs"]), F8, sharding=sh_d
-            ),
+            jax.ShapeDtypeStruct((N_RANKS * c["e"], 1, 1, c["h"]), F32, sharding=sh_d),
+            jax.ShapeDtypeStruct((N_RANKS * c["h"], 2 * c["fs"]), F8, sharding=sh_d),
             jax.ShapeDtypeStruct((N_RANKS * 2 * c["fs"],), F32, sharding=sh_d),
-            jax.ShapeDtypeStruct(
-                (N_RANKS * c["fs"], c["h"]), F8, sharding=sh_d
-            ),
+            jax.ShapeDtypeStruct((N_RANKS * c["fs"], c["h"]), F8, sharding=sh_d),
             jax.ShapeDtypeStruct((N_RANKS * c["h"],), F32, sharding=sh_d),
         )
         mlir = fn.trace(*l_args).lower(lowering_platforms=("tpu",)).as_text()
@@ -884,7 +1036,9 @@ def test_packed_fp4_admission_tpu7x_lowering_and_interpret(monkeypatch):
             jax.random.normal(ks2, (fs, h), F32) / math.sqrt(n * fs)
         )
         ranks_u8.append((w13_u8, w2_u8, s13, s2, sw13, ss13, sw2, ss2))
-        ranks_f8.append((w13_f4.astype(F8), w2_f4.astype(F8), s13, s2, sw13, ss13, sw2, ss2))
+        ranks_f8.append(
+            (w13_f4.astype(F8), w2_f4.astype(F8), s13, s2, sw13, ss13, sw2, ss2)
+        )
 
     x = jax.random.normal(keys[-3], (rows, h), BF16)
     scores = jax.nn.sigmoid(jax.random.normal(keys[-2], (rows, e), F32))
@@ -939,7 +1093,6 @@ def test_packed_fp4_admission_tpu7x_lowering_and_interpret(monkeypatch):
             outs[label] = got[0]
 
     assert np.array_equal(outs["slow"].view(np.uint16), outs["fast"].view(np.uint16))
-
 
 
 # ---------------------------------------------------------------------------
@@ -1815,11 +1968,160 @@ def _flags_worker(rows):
     print("RESULT " + json.dumps(result))
 
 
+def test_row_gathered_interpret_matches_fast_schedule():
+    flags = os.environ.get("XLA_FLAGS", "")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        TPU_MOE_TP_DECODE_VMEM_FRACTION="1.0",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count=4"
+        " --xla_allow_excess_precision=false",
+    )
+    proc = subprocess.run(
+        [sys.executable, __file__, "rg"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
+    assert proc.returncode == 0 and lines, proc.stdout[-3000:] + proc.stderr[-3000:]
+    res = json.loads(lines[-1][len("RESULT ") :])
+    for name, case in res.items():
+        assert case["ranks_identical"], (name, case)
+        assert case["padding_rows_positive_zero"], (name, case)
+        assert not case["races_found"], (name, case)
+        if name.startswith("m32"):
+            assert case["bitwise"], (name, case)
+        else:
+            assert case["rel_l2"] <= 1e-4, (name, case)
+
+
+def _rg_worker():
+    from jax.experimental.pallas import tpu as tpu_info
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import kernel_rg
+
+    pltpu.get_tpu_info = _tpu7x
+    tpu_info.get_tpu_info = _tpu7x
+    n = 4
+    devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
+    assert len(devices) == n, devices
+    mesh = Mesh(np.asarray(devices), ("d",))
+    rank_ids = jnp.arange(n, dtype=jnp.int32).reshape(n, 1)
+    specs = (P("d"), P("d"), P(), P(), P("d")) + (P("d"),) * 8 + (P("d"),)
+
+    def run_case(rows, n_valid, *, ep=False, hot=False, ag_pairs=0, pieces=0):
+        experts = 16
+        c = dict(
+            h=1024,
+            e=experts // 2 if ep else experts,
+            i=256 if ep else 128,
+            fs=128,
+            topk=4,
+        )
+        keys = jax.random.split(
+            jax.random.key(rows + int(ep) * 7 + int(hot) * 13), n + 3
+        )
+        ranks = [_rank_weights(keys[r], c) for r in range(n)]
+        stacked = [jnp.concatenate(ws, axis=0) for ws in zip(*ranks, strict=True)]
+        gate = jax.random.normal(keys[-1], (experts, c["h"])) / math.sqrt(c["h"])
+        bias = jax.random.uniform(keys[-2], (experts,), jnp.float32, -0.05, 0.05)
+        x = jax.random.normal(keys[-3], (rows, c["h"])).astype(jnp.bfloat16)
+        scores = jax.nn.sigmoid(x.astype(jnp.float32) @ gate.T)
+        if hot:
+            scores = scores.at[:, 2].set(1.0)
+        starts = (
+            jnp.asarray([0, 0, c["e"], c["e"]], dtype=jnp.int32)
+            if ep
+            else jnp.zeros(n, dtype=jnp.int32)
+        )
+        ops = (
+            jnp.tile(x, (n, 1)),
+            jnp.tile(scores, (n, 1)),
+            bias,
+            jnp.asarray([n_valid], jnp.int32),
+            rank_ids,
+            *stacked,
+            starts,
+        )
+        sharded_ops = [
+            jax.device_put(a, NamedSharding(mesh, s))
+            for a, s in zip(ops, specs, strict=True)
+        ]
+
+        def build(fn, **kw):
+            def body(x_b, s_b, b_b, nv_b, rk_b, *rest):
+                *w_b, e0_b = rest
+                return fn(
+                    x_b,
+                    s_b,
+                    b_b,
+                    nv_b[0],
+                    rk_b.reshape(()),
+                    *w_b,
+                    e0_b.reshape(()),
+                    routed_scale=ROUTED_SCALE,
+                    topk=c["topk"],
+                    n_ranks=n,
+                    **kw,
+                )
+
+            return jax.jit(
+                jax.shard_map(
+                    body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+                )
+            )
+
+        want, _ = _interpret(
+            build(
+                kernel.moe_tp_decode,
+                fast=True,
+                ag_pairs=ag_pairs,
+                exchange_pieces=pieces,
+            ),
+            *sharded_ops,
+        )
+        pltpu.reset_tpu_interpret_mode_state()
+        got, races = _interpret(
+            build(
+                kernel_rg.moe_tp_decode_rg,
+                ag_pairs=ag_pairs,
+                exchange_pieces=pieces,
+            ),
+            *sharded_ops,
+        )
+        out = got.reshape(n, rows, c["h"]).astype(np.float32)
+        bits = out.view(np.uint32)
+        pad = out[:, min(n_valid, rows) :]
+        a = got.reshape(n, rows, c["h"])[0].astype(np.float64)
+        b = want.reshape(n, rows, c["h"])[0].astype(np.float64)
+        denom = max(float(np.linalg.norm(b)), 1e-12)
+        return dict(
+            ranks_identical=bool((bits == bits[0]).all()),
+            padding_rows_positive_zero=bool(np.all((pad == 0) & ~np.signbit(pad))),
+            races_found=races,
+            bitwise=bool(np.array_equal(got.view(np.uint16), want.view(np.uint16))),
+            rel_l2=float(np.linalg.norm(a - b) / denom),
+        )
+
+    out = {
+        "m32_tp_pairs_pieces": run_case(32, 27, ag_pairs=16, pieces=16),
+        "m32_ep_multichunk": run_case(32, 32, ep=True, ag_pairs=16, pieces=16),
+        "m64_hot_overflow": run_case(64, 58, ep=True, hot=True, ag_pairs=16, pieces=16),
+    }
+    print("RESULT " + json.dumps(out))
+
+
 if __name__ == "__main__":
     # Around everything: pallas_call reads the mode when it is built.
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
         if sys.argv[1:] == ["ep"]:
             _ep_worker()
+        elif sys.argv[1:] == ["rg"]:
+            _rg_worker()
         elif sys.argv[1:2] == ["flags"]:
             _flags_worker(int(sys.argv[2]))
         else:

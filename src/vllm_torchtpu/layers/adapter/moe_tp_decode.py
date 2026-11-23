@@ -40,6 +40,13 @@ all-reduce) instead of the usual path and a psum: the same kernel and the same
 cut-over as under FUSED_MOE_DECODE_KERNEL, which this op stands down for.
 FUSED_MOE_PREFILL_KERNEL_V2 swaps in its stage-A build (per-row activation
 scales) where the layer's experts fit whole.
+
+Row-gathered kernel: with TPU_MOE_TP_DECODE_RG_MIN_ROWS, token counts from
+there up run kernels/experimental/moe_tp_decode/kernel_rg.py instead of the
+kernel: the same operands, routing, all-reduce and output bits, but each
+streamed expert multiplies only its routed rows.
+TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS keeps the kernel to the smaller counts,
+so a count kernel_rg does not admit takes the usual path.
 """
 
 import dataclasses
@@ -80,7 +87,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kern
     scatter_rows,
     token_chunks,
 )
-from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
+from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce, kernel_rg
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.kernels.router_topk import select as router_select
 from vllm_torchtpu.kernels.router_topk import select_bias as router_select_bias
@@ -191,6 +198,13 @@ class _OpStatics:
     # Packed FP4 routed weights (MOE_REQUANTIZE_WEIGHT_DTYPE=fp4, gmm_v2 path)
     # under TPU_PREFILL_SEQ_PARALLEL_EP: jnp.float4_e2m1fn, else None (FP8).
     rhs_quant_dtype: Any = None
+    # TPU_MOE_TP_DECODE_RG_MIN_ROWS: row counts from here up run the row-gathered
+    # kernel (fast schedule only; same output bits). 0 = off.
+    rg_min_rows: int = 0
+    # TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS: the incumbent kernel only up to this
+    # many rows (0 = no cap); above it, rows the row-gathered kernel does not
+    # take run the usual path.
+    incumbent_max_rows: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -226,7 +240,11 @@ def _sds(t: torch.Tensor | jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
     if isinstance(t, jax.ShapeDtypeStruct):
         return t
     shape = tuple(t.shape)
-    if hasattr(torch, "float4_e2m1fn_x2") and t.dtype == torch.float4_e2m1fn_x2 and shape:
+    if (
+        hasattr(torch, "float4_e2m1fn_x2")
+        and t.dtype == torch.float4_e2m1fn_x2
+        and shape
+    ):
         shape = (*shape[:-1], shape[-1] * 2)
     return jax.ShapeDtypeStruct(shape, pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[t.dtype])
 
@@ -444,6 +462,11 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         rhs_quant_dtype != jnp.float4_e2m1fn or layer.w13_weight.dtype != torch.uint8
     ):
         return "packed FP4 routed weights need uint8 float4_e2m1fn weights"
+    fast = bool(envs.TPU_MOE_TP_DECODE_FAST)
+    ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
+    exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
+    rg_min_rows = int(envs.TPU_MOE_TP_DECODE_RG_MIN_ROWS)
+    incumbent_max_rows = int(envs.TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS)
     if rhs_quant_dtype is not None and par.use_ep:
         rows = ()
     else:
@@ -455,20 +478,41 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             layer.w2_weight_scale_inv,
             *shared,
         )
-        rows = tuple(
-            m
-            for m in kernel.ROW_BUCKETS
-            if _kernel_row_ok(m)
-            and kernel.can_use_moe_tp_decode(
-                jax.ShapeDtypeStruct((m, hidden), jnp.bfloat16),
-                jax.ShapeDtypeStruct((m, experts), jnp.float32),
-                *(_sds(t) for t in weights),
+        w_sds = tuple(_sds(t) for t in weights)
+
+        def _row_served(m: int) -> bool:
+            if not _kernel_row_ok(m):
+                return False
+            x_sds = jax.ShapeDtypeStruct((m, hidden), jnp.bfloat16)
+            s_sds = jax.ShapeDtypeStruct((m, experts), jnp.float32)
+            if (
+                rg_min_rows
+                and fast
+                and m >= rg_min_rows
+                and kernel_rg.can_use_moe_tp_decode_rg(
+                    x_sds,
+                    s_sds,
+                    *w_sds,
+                    topk=topk,
+                    n_ranks=n_ranks,
+                    ag_pairs=ag_pairs,
+                    exchange_pieces=exchange_pieces,
+                )
+            ):
+                return True
+            if incumbent_max_rows and m > incumbent_max_rows:
+                return False
+            return kernel.can_use_moe_tp_decode(
+                x_sds,
+                s_sds,
+                *w_sds,
                 topk=topk,
                 n_ranks=n_ranks,
                 gather_down=gather_down,
                 mxu_order=mxu_order,
             )
-        )
+
+        rows = tuple(m for m in kernel.row_buckets() if _row_served(m))
         if not rows:
             return (
                 f"the kernel admits no token count (w13 {list(layer.w13_weight.shape)} "
@@ -490,14 +534,16 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             and hidden % _PREFILL_Q_BLOCK == 0
             else None
         ),
-        fast=bool(envs.TPU_MOE_TP_DECODE_FAST),
-        ag_pairs=int(envs.TPU_MOE_TP_DECODE_AG_PAIRS),
-        exchange_pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
+        fast=fast,
+        ag_pairs=ag_pairs,
+        exchange_pieces=exchange_pieces,
         pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
         half_n_chunk=bool(envs.TPU_MOE_TP_DECODE_HALF_N_CHUNK),
         gather_down=gather_down,
         mxu_order=mxu_order,
         rhs_quant_dtype=rhs_quant_dtype,
+        rg_min_rows=rg_min_rows,
+        incumbent_max_rows=incumbent_max_rows,
     )
     return _Admitted(
         shared=shared,
@@ -640,10 +686,11 @@ def _kernel_rows(n: int, pad_rows: bool) -> int:
     """The row count the kernel runs an n-row call on: n when the kernel has
     that size; the smallest size above n when n is below the smallest size,
     or, with pad_rows, between two sizes; otherwise n (the usual path)."""
-    larger = [m for m in kernel.ROW_BUCKETS if m > n]
-    if n in kernel.ROW_BUCKETS or not larger:
+    buckets = kernel.row_buckets()
+    larger = [m for m in buckets if m > n]
+    if n in buckets or not larger:
         return n
-    if n < kernel.ROW_BUCKETS[0] or pad_rows:
+    if n < buckets[0] or pad_rows:
         return larger[0]
     return n
 
@@ -676,7 +723,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         weights = (w13, w2, s13, s2, sw13, ss13, sw2, ss2)
         m = _kernel_rows(n, statics.pad_rows)
         allow_kernel = not (statics.use_ep and statics.rhs_quant_dtype is not None)
-        if allow_kernel and m != n:
+        if allow_kernel and m != n and _kernel_row_ok(m):
             # A decode bucket the kernel has no size for (4 and 8 from
             # TPU_TOKEN_BUCKET_EXTRA, below its smallest size; 48, between
             # sizes, with TPU_MOE_TP_DECODE_PAD_ROWS): run the kernel on `m`
@@ -684,9 +731,43 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             # n_valid (admission requires TPU_MOE_SKIP_PADDED_TOKENS) and every
             # row is independent, so the first n rows are bit for bit the m-row
             # bucket's; the plain-XLA fallback below costs far more.
+            # TPU_MOE_TP_DECODE_RG_MIN_ROWS and TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS
+            # govern `m` just as they govern an exact `n` bucket below.
             xp = jnp.pad(x, ((0, m - n), (0, 0)))
             sp = jnp.pad(scores, ((0, m - n), (0, 0)))
-            if _kernel_row_ok(m) and kernel.can_use_moe_tp_decode(
+            if (
+                statics.rg_min_rows
+                and statics.fast
+                and m >= statics.rg_min_rows
+                and kernel_rg.can_use_moe_tp_decode_rg(
+                    xp,
+                    sp,
+                    bias,
+                    *weights,
+                    topk=statics.topk,
+                    n_ranks=n_ranks,
+                    ag_pairs=statics.ag_pairs,
+                    exchange_pieces=statics.exchange_pieces,
+                )
+            ):
+                return kernel_rg.moe_tp_decode_rg(
+                    xp,
+                    sp,
+                    bias,
+                    n_valid,
+                    rank.reshape(()),
+                    *weights,
+                    e0.reshape(()),
+                    routed_scale=statics.routed_scale,
+                    topk=statics.topk,
+                    n_ranks=n_ranks,
+                    hbm_operands=statics.hbm_operands,
+                    ag_pairs=statics.ag_pairs,
+                    exchange_pieces=statics.exchange_pieces,
+                )[:n]
+            if (
+                not statics.incumbent_max_rows or m <= statics.incumbent_max_rows
+            ) and kernel.can_use_moe_tp_decode(
                 xp,
                 sp,
                 bias,
@@ -718,6 +799,41 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         if (
             allow_kernel
             and _kernel_row_ok(n)
+            and statics.rg_min_rows
+            and statics.fast
+            and n >= statics.rg_min_rows
+            and kernel_rg.can_use_moe_tp_decode_rg(
+                x,
+                scores,
+                bias,
+                *weights,
+                topk=statics.topk,
+                n_ranks=n_ranks,
+                ag_pairs=statics.ag_pairs,
+                exchange_pieces=statics.exchange_pieces,
+            )
+        ):
+            # Row-gathered expert compute: the same output bits as the
+            # incumbent's fast schedule, without its dense pass over all rows.
+            return kernel_rg.moe_tp_decode_rg(
+                x,
+                scores,
+                bias,
+                n_valid,
+                rank.reshape(()),
+                *weights,
+                e0.reshape(()),
+                routed_scale=statics.routed_scale,
+                topk=statics.topk,
+                n_ranks=n_ranks,
+                hbm_operands=statics.hbm_operands,
+                ag_pairs=statics.ag_pairs,
+                exchange_pieces=statics.exchange_pieces,
+            )
+        if (
+            allow_kernel
+            and _kernel_row_ok(n)
+            and (not statics.incumbent_max_rows or n <= statics.incumbent_max_rows)
             and kernel.can_use_moe_tp_decode(
                 x,
                 scores,
@@ -868,11 +984,7 @@ def _ep_rotated_gather(
     chunk = x.shape[0] // chunks
     min_cols = spec.nsub * rotated_collectives.LANES
     r_u16 = lax.bitcast_convert_type(routes, jnp.uint16).reshape(x.shape[0], -1)
-    if (
-        gather_fp8
-        and x.shape[1] % _PREFILL_Q_BLOCK == 0
-        and x.dtype == jnp.bfloat16
-    ):
+    if gather_fp8 and x.shape[1] % _PREFILL_Q_BLOCK == 0 and x.dtype == jnp.bfloat16:
         blocks = x.shape[1] // _PREFILL_Q_BLOCK
         xb = x.reshape(x.shape[0], blocks, _PREFILL_Q_BLOCK)
         amax = jnp.max(jnp.abs(xb), axis=2)
@@ -881,12 +993,21 @@ def _ep_rotated_gather(
         inv = jnp.where(
             scale > 0, 1.0 / jnp.where(scale > 0, scale.astype(jnp.float32), 1.0), 0.0
         )
-        x_q = (xb.astype(jnp.float32) * inv[:, :, None]).astype(
-            jnp.float8_e4m3fn
-        ).reshape(x.shape)
+        x_q = (
+            (xb.astype(jnp.float32) * inv[:, :, None])
+            .astype(jnp.float8_e4m3fn)
+            .reshape(x.shape)
+        )
         s_u16 = lax.bitcast_convert_type(scale, jnp.uint16)
         meta = jnp.concatenate([r_u16, s_u16], axis=1)
-        pad = max(min_cols, -(-meta.shape[1] // rotated_collectives.LANES) * rotated_collectives.LANES) - meta.shape[1]
+        pad = (
+            max(
+                min_cols,
+                -(-meta.shape[1] // rotated_collectives.LANES)
+                * rotated_collectives.LANES,
+            )
+            - meta.shape[1]
+        )
         meta_pad = jnp.pad(meta, ((0, 0), (0, pad))) if pad else meta
         if rotated_collectives.all_gather_supports(
             chunk, x_q.shape[1], x_q.dtype, cores=cores
@@ -905,7 +1026,13 @@ def _ep_rotated_gather(
             ).reshape(n, x.shape[1])
             return gx, lax.bitcast_convert_type(gr_u16, jnp.int32)
 
-    pad = max(min_cols, -(-r_u16.shape[1] // rotated_collectives.LANES) * rotated_collectives.LANES) - r_u16.shape[1]
+    pad = (
+        max(
+            min_cols,
+            -(-r_u16.shape[1] // rotated_collectives.LANES) * rotated_collectives.LANES,
+        )
+        - r_u16.shape[1]
+    )
     r_pad = jnp.pad(r_u16, ((0, 0), (0, pad))) if pad else r_u16
     if rotated_collectives.all_gather_supports(
         chunk, x.shape[1], x.dtype, cores=cores
@@ -1546,7 +1673,7 @@ def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] |
             _EP_SCATTER_PLACES[mesh] = _ep_scatter_places(mesh)
         setattr(layer.quant_method, _OP_SPLIT_ATTR, _get_op(mesh, statics, split=True))
         setattr(layer, TOKEN_SPLIT_MOE_ATTR, slot)
-        return mesh, max(kernel.ROW_BUCKETS), layer._moe_tp_decode_rank
+        return mesh, max(kernel.row_buckets()), layer._moe_tp_decode_rank
     if not envs.FUSED_MOE_PREFILL_KERNEL_V2 or statics.prefill_above is None:
         return None
     method = layer.quant_method

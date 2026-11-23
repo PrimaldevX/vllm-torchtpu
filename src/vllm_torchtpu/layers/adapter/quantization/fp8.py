@@ -994,11 +994,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         a weight or routing layout the kernel cannot serve.
         """
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+        from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+            moe_tp_decode_nvfp4_owns_dp_collectives,
+        )
 
         return (
             enable_pipelined_collective_and_compute()
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
+            or moe_tp_decode_nvfp4_owns_dp_collectives(self)
             or envs.TPU_MOE_FP8_ALL_GATHER
         )
 

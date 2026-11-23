@@ -151,10 +151,13 @@ def ep_device_ids() -> tuple[int, ...] | None:
 
 
 def _keep_rank_order_for_dp_tp(ep_world: int) -> bool:
-    """Whether ``TPU_SMALL_ALL_REDUCE_DP_TP`` reshapes the EP mesh as ``(dp, tp)``."""
+    """Whether a DP x TP kernel needs the EP mesh kept in ``(dp, tp)`` rank order."""
     from vllm_torchtpu import envs
 
-    if not envs.TPU_SMALL_ALL_REDUCE_DP_TP:
+    if not (
+        envs.TPU_SMALL_ALL_REDUCE_DP_TP
+        or (envs.USE_MOE_TP_DECODE_NVFP4_KERNEL and envs.TPU_MOE_TP_DECODE_NVFP4_DP)
+    ):
         return False
     try:
         dp = int(parallel_state.get_dp_group().world_size)

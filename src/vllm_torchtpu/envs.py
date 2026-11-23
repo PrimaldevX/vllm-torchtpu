@@ -416,6 +416,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS: int = 0
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER: bool = False
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS: int = 48
+    TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
@@ -3090,6 +3091,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS", 48
     ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: admit data-parallel expert-parallel
+    # MoE layers (dp_size > 1, ep_size * tp_size == dp_size * attn_tp_size),
+    # fusing the cross-DP activation/router gather, 1/dp_size shared-expert
+    # scaling, 16-core decode all-reduce up to 192 combined rows, and output
+    # slice back to each DP replica's tokens. Default off.
+    "TPU_MOE_TP_DECODE_NVFP4_DP": env_bool("TPU_MOE_TP_DECODE_NVFP4_DP", default=False),
     # With TPU_FUSED_OPROJ_AR: lift the 96-row hard cap on fp8_oproj_all_reduce /
     # fp8_uv_oproj_all_reduce to 128 rows when TPU_FUSED_OPROJ_AR_MAX_ROWS > 96.
     "TPU_FUSED_OPROJ_AR_ABOVE_96": env_bool(

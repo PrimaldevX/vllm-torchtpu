@@ -588,7 +588,7 @@ def _shared_expert(xq_ref, xs, sw13_ref, ss13_ref, sw2_ref, ss2_ref, out_ref):
         act.astype(jnp.bfloat16), axis=1, target_dtype=FP8
     )
     y = jnp.dot(act_q, sw2_ref[...], preferred_element_type=jnp.float32)
-    out_ref[...] = y * act_scale * ss2_ref[...]
+    out_ref[...] = (y * act_scale * ss2_ref[...]).astype(out_ref.dtype)
 
 
 def _combine(routed_sum, shared_sum, routed_scale):

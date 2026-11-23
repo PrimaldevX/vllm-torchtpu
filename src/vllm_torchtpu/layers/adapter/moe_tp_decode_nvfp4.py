@@ -55,6 +55,8 @@ _OP_ATTR = "_moe_tp_decode_nvfp4_op"
 _OP_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_prequant"
 _OP_SPLIT_ATTR = "_moe_tp_decode_nvfp4_op_split"
 _OP_SPLIT_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_split_prequant"
+_DP_OWNED_ATTR = "_moe_tp_decode_nvfp4_owns_dp"
+_DP_PACK_ALIGN = 128
 _PREFILL_PROBE_ROWS = 128
 _PREFILL_MIN_TOKENS: dict[prefill_nvfp4.ActMode, int] = {
     "w4a16": 2048,
@@ -87,10 +89,15 @@ class _OpStatics(fp8_decode._OpStatics):
     # Same output bits.
     row_gather: bool = False
     row_gather_min_rows: int = 48
+    # TPU_MOE_TP_DECODE_NVFP4_DP: number of DP replicas whose tokens and
+    # routed/shared partials are fused over the 1-D EP mesh (1 = plain TP/EPxTP).
+    dp_size: int = 1
 
 
-def _row_buckets(rows_above_64: bool) -> tuple[int, ...]:
+def _row_buckets(rows_above_64: bool, dp_size: int = 1) -> tuple[int, ...]:
     """Decode row buckets enabled for ``moe_tp_decode_nvfp4``."""
+    if dp_size > 1:
+        return kernel.DP_ROW_BUCKETS
     return kernel.EXTENDED_ROW_BUCKETS if rows_above_64 else kernel.ROW_BUCKETS
 
 
@@ -103,6 +110,97 @@ def _row_cap_ok(m: int, max_rows: int) -> bool:
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
     """Whether arming gave this layer's quant method the fused FP4 TP op."""
     return getattr(quant_method, _OP_ATTR, None) is not None
+
+
+def moe_tp_decode_nvfp4_owns_dp_collectives(quant_method: Any) -> bool:
+    """Whether an armed NVFP4 layer owns its DP dispatch and combine."""
+    return bool(getattr(quant_method, _DP_OWNED_ATTR, False)) and (
+        moe_tp_decode_nvfp4_supported(quant_method)
+    )
+
+
+def _dp_topology() -> fp8_decode._Topology | str:
+    """Resolve the 1-D EP mesh spanning ``dp_size * tp_size`` ranks when
+    ``TPU_MOE_TP_DECODE_NVFP4_DP`` is enabled, verifying that mesh indices
+    ``d * tp_size + t`` match ``(dp_rank=d, tp_rank=t)``."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.distributed.ep_mesh import (
+        build_ep_mesh,
+        ep_mesh_index,
+        get_ep_group,
+    )
+    from vllm_torchtpu.distributed.pcp import get_pcp_world_size
+
+    try:
+        dp = parallel_state.get_dp_group()
+        tp = parallel_state.get_tp_group()
+    except (AssertionError, AttributeError, RuntimeError):
+        return "the DP / TP group is not initialized"
+    if get_pcp_world_size() != 1:
+        return "DP decode MoE needs pcp 1"
+    ep = get_ep_group()
+    if ep is None:
+        return "no EP group"
+    dp_ranks = tuple(int(r) for r in dp.ranks)
+    tp_ranks = tuple(int(r) for r in tp.ranks)
+    ep_ranks = tuple(int(r) for r in ep.ranks)
+    dp_size, tp_size = len(dp_ranks), len(tp_ranks)
+    if dp_size <= 1 or tp_size < 1 or len(ep_ranks) != dp_size * tp_size:
+        return f"EP group {ep_ranks} does not span dp {dp_size} x tp {tp_size}"
+    try:
+        world = torch.distributed.get_world_size()
+    except (AssertionError, AttributeError, RuntimeError, ValueError):
+        return "torch.distributed is not initialized"
+    if len(ep_ranks) != world:
+        return f"the EP group has {len(ep_ranks)} of {world} ranks"
+    mesh = build_ep_mesh()
+    mesh_index = ep_mesh_index()
+    assert mesh is not None and mesh_index is not None
+    if getattr(ep, "cpu_group", None) is not None and int(ep.world_size) > 1:
+        my_rank = int(tp_ranks[int(tp.rank_in_group)])
+        seen_raw: list[Any] = [None] * int(ep.world_size)
+        torch.distributed.all_gather_object(
+            seen_raw,
+            dict(
+                mesh_index=mesh_index,
+                rank=my_rank,
+                dp_ranks=dp_ranks,
+                tp_ranks=tp_ranks,
+            ),
+            group=ep.cpu_group,
+        )
+        seen = sorted(seen_raw, key=lambda s: s["mesh_index"])
+        if [s["mesh_index"] for s in seen] != list(range(dp_size * tp_size)):
+            return "EP mesh indices are not 0..dp*tp-1"
+        for d in range(dp_size):
+            row = seen[d * tp_size : (d + 1) * tp_size]
+            want_tp = ep_ranks[d * tp_size : (d + 1) * tp_size]
+            if any(s["tp_ranks"] != want_tp for s in row):
+                return (
+                    f"DP replica {d} TP ranks {row[0]['tp_ranks']} != "
+                    f"contiguous EP slice {want_tp}"
+                )
+        for t in range(tp_size):
+            col_ranks = tuple(seen[d * tp_size + t]["rank"] for d in range(dp_size))
+            if any(
+                seen[d * tp_size + t]["dp_ranks"] != col_ranks for d in range(dp_size)
+            ):
+                return (
+                    f"TP lane {t} DP ranks do not match strided EP column {col_ranks}"
+                )
+    return fp8_decode._Topology(mesh=mesh, mesh_index=mesh_index, dp_size=dp_size)
+
+
+def _topology() -> fp8_decode._Topology | str:
+    topo = fp8_decode._topology()
+    if (
+        isinstance(topo, str)
+        and envs.TPU_MOE_TP_DECODE_NVFP4_DP
+        and topo.startswith("TP ranks ")
+    ):
+        return _dp_topology()
+    return topo
 
 
 def _proposed_routed_sds(
@@ -157,6 +255,7 @@ def _admit(
     runner: Any,
     n_ranks: int,
     *,
+    dp_size: int = 1,
     proposed_routed: tuple[Any, Any, tuple[Any, Any]] | None = None,
     pre_load: bool = False,
 ) -> fp8_decode._Admitted | str:
@@ -170,6 +269,13 @@ def _admit(
         from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
     except ImportError:
         VllmFp8MoEMethodTPU = None  # type: ignore[assignment,misc]
+
+    allow_dp = bool(envs.TPU_MOE_TP_DECODE_NVFP4_DP) and dp_size > 1
+    par_dp = int(runner.moe_config.moe_parallel_config.dp_size)
+    if allow_dp and par_dp != dp_size:
+        return f"runner dp {par_dp} != topology dp {dp_size}"
+    if allow_dp and n_ranks % dp_size != 0:
+        return f"mesh size {n_ranks} is not divisible by dp {dp_size}"
 
     def _accept_qm(qm: Any, layer: Any) -> str | None:
         if type(qm) is VllmNvfp4MoEMethod:
@@ -203,7 +309,8 @@ def _admit(
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64)
-    row_buckets = _row_buckets(rows_above_64)
+    eff_dp = dp_size if allow_dp else 1
+    row_buckets = _row_buckets(rows_above_64, dp_size=eff_dp)
     max_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS)
 
     def _can_use_admit(*args, topk: int, n_ranks: int) -> bool:
@@ -267,8 +374,11 @@ def _admit(
                     tuple(sw13_t.shape),
                     reason,
                 )
+        base_kw = dict(base)
+        if eff_dp > 1 and not envs.is_set("TPU_MOE_TP_DECODE_PAD_ROWS"):
+            base_kw["pad_rows"] = True
         return _OpStatics(
-            **base,
+            **base_kw,
             prefill_above=prefill_above,
             prefill_act_mode=prefill_act_mode,
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
@@ -276,9 +386,10 @@ def _admit(
             max_rows=max_rows,
             row_gather=bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER),
             row_gather_min_rows=int(envs.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS),
+            dp_size=eff_dp,
         )
 
-    return fp8_decode._admit_common(
+    adm = fp8_decode._admit_common(
         runner,
         n_ranks,
         quant_cls=VllmNvfp4MoEMethod,
@@ -295,7 +406,19 @@ def _admit(
         build_statics=_build_statics,
         proposed_routed=proposed_routed,
         pre_load=pre_load,
+        allow_dp=allow_dp,
     )
+    if not isinstance(adm, str) and eff_dp > 1 and not pre_load:
+        # Shared-expert weights are TP-sharded within each DP replica and
+        # replicated across the dp_size DP replicas. Summing partials across
+        # all dp_size * tp_size ranks would multiply the shared expert by
+        # dp_size unless down_proj's output scale is divided by dp_size.
+        sw13_t, ss13_t, sw2_t, ss2_t = adm.shared
+        ss2_scaled = (
+            ss2_t.detach().to(torch.float32) * (1.0 / float(eff_dp))
+        ).contiguous()
+        adm = dataclasses.replace(adm, shared=(sw13_t, ss13_t, sw2_t, ss2_scaled))
+    return adm
 
 
 def precheck_admission(
@@ -321,11 +444,18 @@ def precheck_admission(
     )
     if isinstance(proposed, str):
         return proposed
-    topo = fp8_decode._topology()
+    topo = _topology()
+    dp_size = 1 if isinstance(topo, str) else getattr(topo, "dp_size", 1)
     res = fp8_decode._admit_runner(
         runner,
         topo,
-        lambda r, n: _admit(r, n, proposed_routed=proposed, pre_load=True),
+        lambda r, n: _admit(
+            r,
+            n,
+            dp_size=dp_size,
+            proposed_routed=proposed,
+            pre_load=True,
+        ),
         pre_load=True,
     )
     return res if isinstance(res, str) else None
@@ -384,9 +514,49 @@ def _prefill_chain(
     )
 
 
+def _dp_gather_inputs(
+    x: jax.Array,
+    scores: jax.Array,
+    is_pad_loc: jax.Array,
+    *,
+    axis: str,
+    dp_groups: list[list[int]],
+    dp_size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Gather ``(x, scores, is_pad)`` across ``dp_size`` peers in one fused
+    ``uint16`` ``all_gather`` per TP lane, sanitizing local padded rows first."""
+    n_loc, h = x.shape
+    e_tot = scores.shape[1]
+    n_tot = dp_size * n_loc
+    x_clean = jnp.where(is_pad_loc[:, None], jnp.zeros_like(x), x)
+    sc_clean = jnp.where(is_pad_loc[:, None], jnp.zeros_like(scores), scores)
+    x_u16 = jax.lax.bitcast_convert_type(x_clean, jnp.uint16)
+    sc_u16 = jax.lax.bitcast_convert_type(sc_clean, jnp.uint16).reshape(
+        n_loc, 2 * e_tot
+    )
+    pad_u16 = is_pad_loc[:, None].astype(jnp.uint16)
+    meta_cols = 2 * e_tot + 1
+    pad_cols = (-meta_cols) % _DP_PACK_ALIGN
+    parts = [x_u16, sc_u16, pad_u16]
+    if pad_cols:
+        parts.append(jnp.zeros((n_loc, pad_cols), dtype=jnp.uint16))
+    packed = jnp.concatenate(parts, axis=1)
+    gathered = jax.lax.all_gather(
+        packed, axis, axis_index_groups=dp_groups, axis=0, tiled=True
+    )
+    x_all = jax.lax.bitcast_convert_type(gathered[:, :h], jnp.bfloat16)
+    sc_all = jax.lax.bitcast_convert_type(
+        gathered[:, h : h + 2 * e_tot].reshape(n_tot, e_tot, 2), jnp.float32
+    )
+    is_pad_all = gathered[:, h + 2 * e_tot] != 0
+    row_idx = jnp.arange(n_tot, dtype=jnp.int32)
+    nv_tot = jnp.max(jnp.where(is_pad_all, jnp.int32(0), row_idx + 1))
+    return x_all, sc_all, is_pad_all, nv_tot
+
+
 def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     """Per-rank body under ``shard_map`` over ``axis``."""
-    row_buckets = _row_buckets(statics.rows_above_64)
+    row_buckets = _row_buckets(statics.rows_above_64, dp_size=statics.dp_size)
 
     def _above(
         x,
@@ -504,15 +674,97 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             **({"row_gather": True} if row_gather else {}),
         )
 
-    return fp8_decode._make_op_body(
-        statics,
-        n_ranks,
-        axis,
-        row_buckets=row_buckets,
-        can_use_fn=_can_use,
-        decode_fn=_decode,
-        above_fn=_above,
-    )
+    if statics.dp_size <= 1:
+        return fp8_decode._make_op_body(
+            statics,
+            n_ranks,
+            axis,
+            row_buckets=row_buckets,
+            can_use_fn=_can_use,
+            decode_fn=_decode,
+            above_fn=_above,
+        )
+
+    dp_size = statics.dp_size
+    tp_size = n_ranks // dp_size
+    dp_groups = [[d * tp_size + t for d in range(dp_size)] for t in range(tp_size)]
+
+    def dp_body(
+        x,
+        scores,
+        bias,
+        pad_mask,
+        w13,
+        w2,
+        s13,
+        s2,
+        sw13,
+        ss13,
+        sw2,
+        ss2,
+        rank,
+        e0,
+        *prequant,
+    ):
+        del prequant
+        n_loc = x.shape[0]
+        is_pad_loc = pad_mask[:n_loc]
+        x_all, sc_all, is_pad_all, nv_tot = _dp_gather_inputs(
+            x,
+            scores,
+            is_pad_loc,
+            axis=axis,
+            dp_groups=dp_groups,
+            dp_size=dp_size,
+        )
+        n_tot = x_all.shape[0]
+        weights = (w13, w2, s13, s2, sw13, ss13, sw2, ss2)
+        m = fp8_decode._kernel_rows_for(n_tot, statics.pad_rows, row_buckets)
+        out_all = None
+        if m != n_tot:
+            xp = jnp.pad(x_all, ((0, m - n_tot), (0, 0)))
+            sp = jnp.pad(sc_all, ((0, m - n_tot), (0, 0)))
+            if fp8_decode._kernel_row_ok(m) and _can_use(xp, sp, bias, *weights):
+                out_all = _decode(
+                    xp, sp, bias, nv_tot, rank.reshape(()), *weights, e0.reshape(())
+                )[:n_tot]
+        if (
+            out_all is None
+            and fp8_decode._kernel_row_ok(n_tot)
+            and _can_use(x_all, sc_all, bias, *weights)
+        ):
+            out_all = _decode(
+                x_all, sc_all, bias, nv_tot, rank.reshape(()), *weights, e0.reshape(())
+            )
+        if out_all is None:
+            if statics.prefill_above is not None and n_tot > statics.prefill_above:
+                out_all = _above(
+                    x_all,
+                    sc_all,
+                    bias,
+                    is_pad_all,
+                    *weights,
+                    statics=statics,
+                    axis=axis,
+                    e0=e0,
+                    prequant=(),
+                ).astype(x.dtype)
+            else:
+                partial = fp8_decode._tp_chain(
+                    x_all,
+                    sc_all,
+                    bias,
+                    is_pad_all,
+                    *weights,
+                    statics,
+                    e0.reshape(()),
+                )
+                out_all = jax.lax.psum(partial, axis)
+        dp_rk = jax.lax.div(rank.reshape(()), tp_size)
+        out_loc = jax.lax.dynamic_slice_in_dim(out_all, dp_rk * n_loc, n_loc, axis=0)
+        return jnp.where(is_pad_loc[:, None], jnp.zeros_like(out_loc), out_loc)
+
+    return dp_body
 
 
 def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
@@ -717,6 +969,15 @@ def should_arm() -> bool:
     return envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
 
 
+def _on_arm(runner: Any, adm: fp8_decode._Admitted, topo: fp8_decode._Topology) -> None:
+    del adm
+    setattr(
+        runner.routed_experts.quant_method,
+        _DP_OWNED_ATTR,
+        bool(getattr(topo, "dp_size", 1) > 1),
+    )
+
+
 def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> int:
     """Arm every admitted NVFP4 MoE layer of ``model`` and ``draft_model``."""
     return fp8_decode._arm_layers(
@@ -732,6 +993,8 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         env_flag=_ENV_FLAG,
         log_tag="moe_tp_decode_nvfp4",
         log_obj=logger,
+        topology_fn=_topology,
+        on_arm_fn=_on_arm,
     )
 
 
@@ -749,7 +1012,7 @@ def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] |
     if entry is None:
         return None
     (mesh, statics, prequant, split, *_), _ = entry
-    if prequant or split or statics.prefill_above is None:
+    if prequant or split or statics.prefill_above is None or statics.dp_size > 1:
         return None
     method = layer.quant_method
     setattr(method, _OP_SPLIT_ATTR, _get_op(mesh, statics, split=True))

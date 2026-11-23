@@ -79,6 +79,7 @@ from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 FP4 = jnp.float4_e2m1fn
 ROW_BUCKETS = (16, 32, 48, 64, 80, 96)
 EXTENDED_ROW_BUCKETS = (*ROW_BUCKETS, 112, 128)
+DP_ROW_BUCKETS = (*EXTENDED_ROW_BUCKETS, 144, 160, 176, 192)
 _PACK4 = 8
 _Q_BLOCK = 512
 _H_ALIGN = 512
@@ -113,6 +114,12 @@ def _split_entry(n_valid_ref, rank_ref, e0_ref, *refs, **kwargs):
     return _kernel(_Meta((n_valid_ref, rank_ref, e0_ref)), *refs, **kwargs)
 
 
+def _shared_scratch_dtype(m: int):
+    """Above 128 rows, stage the shared-expert output in bf16 (which _combine
+    immediately rounds to anyway) to keep 192-row row_gather within VMEM."""
+    return jnp.bfloat16 if m > EXTENDED_ROW_BUCKETS[-1] else jnp.float32
+
+
 def _vmem_plan(
     m,
     h,
@@ -137,6 +144,7 @@ def _vmem_plan(
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
     f32, bf16, u32 = jnp.float32, jnp.bfloat16, jnp.uint32
     rows = m + _GROUP if row_gather else m
+    shared_dt = _shared_scratch_dtype(m)
     fixed = (
         2 * t((m, h), bf16)  # x in, out
         + t((m, e_pad), f32)  # scores
@@ -149,7 +157,7 @@ def _vmem_plan(
         + t((rows, h), f32 if row_gather else FP8)  # xq (per 512-col block)
         + t((h // _Q_BLOCK, rows, info.num_lanes), f32)  # xs
         + t((rows, h), f32)  # owner
-        + t((m, h), f32)  # shared
+        + t((m, h), shared_dt)  # shared
         + t((rows, e_pad), f32)  # wtab
         + t((4, e_pad), jnp.int32)  # hits_v
     )
@@ -161,8 +169,15 @@ def _vmem_plan(
         + t((b13, 1, group * 2 * i), f32)
         + t((group, b2, 1, h), f32)
     )
-    need = fixed + nb * slot + all_reduce.vmem_bytes(spec, info)
-    limit = int(need * VMEM_HEADROOM)
+    ar_bytes = all_reduce.vmem_bytes(spec, info)
+    need = fixed + nb * slot + ar_bytes
+    if m > EXTENDED_ROW_BUCKETS[-1]:
+        # all_reduce.vmem_bytes already budgets 2 * [m, h] f32 for epilogue
+        # temporaries; avoid scaling that transient allowance a second time.
+        ar_tmp = 2 * t((m, h), f32)
+        limit = int((need - ar_tmp) * VMEM_HEADROOM) + ar_tmp
+    else:
+        limit = int(need * VMEM_HEADROOM)
     if limit > int(info.vmem_capacity_bytes * VMEM_FRACTION):
         return None
     return need, min(limit, info.vmem_capacity_bytes)
@@ -1106,7 +1121,7 @@ def moe_tp_decode_nvfp4(
                 pltpu.VMEM((rows, h), jnp.float32 if row_gather else FP8),
                 pltpu.VMEM((h // _Q_BLOCK, rows, info.num_lanes), jnp.float32),
                 pltpu.VMEM((rows, h), jnp.float32),
-                pltpu.VMEM((m, h), jnp.float32),
+                pltpu.VMEM((m, h), _shared_scratch_dtype(m)),
                 pltpu.VMEM((rows, e_pad), jnp.float32),
                 pltpu.VMEM((4 if fast else 1, e_pad), jnp.int32),
                 pltpu.SMEM((4 if fast else 1, e_pad), jnp.int32),

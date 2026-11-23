@@ -325,13 +325,18 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
     @property
     def supports_internal_mk(self) -> bool:
         # We need to take control of collective communication (AllGather/ReduceScatter)
-        # to pipeline them with MoE computation when chunking is enabled.
+        # to pipeline them with MoE computation when chunking is enabled, or when
+        # a fused MoE op owns the cross-DP dispatch and combine.
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+        from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+            moe_tp_decode_nvfp4_owns_dp_collectives,
+        )
 
         return (
             enable_pipelined_collective_and_compute()
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
+            or moe_tp_decode_nvfp4_owns_dp_collectives(self)
         )
 
     def get_fused_moe_quant_config(self, layer):

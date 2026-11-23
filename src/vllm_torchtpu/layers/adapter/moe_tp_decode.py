@@ -151,6 +151,7 @@ _RUNNER_REF_ATTR = "_tpu_moe_runner_ref"
 class _Topology:
     mesh: Any
     mesh_index: int
+    dp_size: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1339,13 +1340,15 @@ def _selftest(
     return failures
 
 
-def _chip_places(topo: _Topology) -> list[tuple[tuple[int, ...], int]]:
+def _chip_places(
+    topo: _Topology, gather_fn: Callable[[Any], list] | None = None
+) -> list[tuple[tuple[int, ...], int]]:
     """(chip coords, core on chip) at each index of the op's mesh, gathered
-    over the TP group (small_all_reduce_op._chip_places). Collective."""
+    over the TP (or EP) group (small_all_reduce_op._chip_places). Collective."""
     from vllm_torchtpu.layers.adapter import small_all_reduce_op
 
     return small_all_reduce_op._chip_places(
-        topo.mesh, topo.mesh_index, _gather, who="moe_tp_decode"
+        topo.mesh, topo.mesh_index, gather_fn or _gather, who="moe_tp_decode"
     )
 
 
@@ -1415,11 +1418,13 @@ def _gather(obj) -> list:
     return seen
 
 
-def _check_ranks_agree(entry: dict) -> None:
-    """Raise unless every TP rank arms the same layers with the same statics
-    and, when any layer is armed, the mesh indices are 0..n-1 once each (the
-    kernel addresses peers, and orders its f32 sum, by mesh index)."""
-    seen = _gather(entry)
+def _check_ranks_agree(
+    entry: dict, gather_fn: Callable[[Any], list] | None = None
+) -> None:
+    """Raise unless every TP (or EP) rank arms the same layers with the same
+    statics and, when any layer is armed, the mesh indices are 0..n-1 once each
+    (the kernel addresses peers, and orders its f32 sum, by mesh index)."""
+    seen = (gather_fn or _gather)(entry)
     problems = []
     if any(s["sig"] != seen[0]["sig"] for s in seen):
         problems.append("arming signatures differ")
@@ -1708,6 +1713,7 @@ def _admit_common(
     accept_qm: Callable[[Any, Any], str | None] | None = None,
     proposed_routed: tuple[Any, Any, tuple[Any, Any]] | None = None,
     pre_load: bool = False,
+    allow_dp: bool = False,
 ) -> _Admitted | str:
     """Shared admission checks across TP decode MoE adapters."""
     from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
@@ -1757,8 +1763,14 @@ def _admit_common(
         return f"needs TP MoE over {n_ranks} ranks (ep {par.ep_size}, tp {par.tp_size})"
     else:
         experts_start = 0
-    if par.dp_size != 1 or par.pcp_size != 1 or cfg.is_sequence_parallel:
+    if (
+        par.pcp_size != 1
+        or cfg.is_sequence_parallel
+        or (not allow_dp and par.dp_size != 1)
+    ):
         return "needs dp 1, pcp 1 and no sequence-parallel MoE"
+    if par.dp_size != 1 and not par.use_ep:
+        return "DP decode MoE needs expert parallelism"
     if par.enable_eplb:
         return "EPLB is on"
     if runner.gate is None or runner.shared_expert_gate is not None:
@@ -1959,14 +1971,17 @@ def _build_jax_op(
     make_body: Callable[[Any, int, str], Any],
     prequant: bool = False,
     split: bool = False,
+    sharded_pad_mask: bool = False,
     extra_key: tuple[Any, ...] = (),
 ):
+    use_sharded_pad = sharded_pad_mask or getattr(statics, "dp_size", 1) > 1
     key = (mesh, statics, prequant, split, extra_key)
     op = cache.get(key)
     if op is not None:
         return op
     axis = mesh.axis_names[0]
-    specs = (P(axis), P(axis), P(), P()) + (P(axis),) * (12 if prequant else 10)
+    pad_spec = P(axis) if use_sharded_pad else P()
+    specs = (P(axis), P(axis), P(), pad_spec) + (P(axis),) * (12 if prequant else 10)
     body = make_body(statics, int(mesh.size), axis)
 
     sharded = jax.shard_map(
@@ -2054,18 +2069,38 @@ def _arm_layers(
     draft_model: torch.nn.Module | None,
     *,
     is_already_armed: Callable[[Any], bool],
-    admit_fn: Callable[[Any, int], _Admitted | str],
+    admit_fn: Callable[..., _Admitted | str],
     get_op_fn: Callable[[Any, Any], Any],
     op_attr: str,
     buffers: tuple[str, ...],
     env_flag: str,
     log_tag: str,
     log_obj: Any,
+    topology_fn: Callable[[], _Topology | str] | None = None,
+    gather_fn: Callable[[Any], list] | None = None,
+    on_arm_fn: Callable[[Any, _Admitted, _Topology], None] | None = None,
 ) -> int:
     """Shared arm loop across TP decode MoE adapters."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
-    topo = _topology()  # collective: first, on every rank
+    topo = (topology_fn or _topology)()  # collective: first, on every rank
+    active_gather = gather_fn
+    if (
+        active_gather is None
+        and not isinstance(topo, str)
+        and getattr(topo, "dp_size", 1) > 1
+    ):
+        ep = get_ep_group()
+        if ep is not None and getattr(ep, "cpu_group", None) is not None:
+
+            def _ep_gather(obj: Any) -> list:
+                if ep.world_size == 1:
+                    return [obj]
+                seen = [None] * int(ep.world_size)
+                torch.distributed.all_gather_object(seen, obj, group=ep.cpu_group)
+                return seen
+
+            active_gather = _ep_gather
     target = [m for m in model.modules() if isinstance(m, MoERunner)]
     known = {id(r) for r in target}
     drafter = (
@@ -2079,10 +2114,19 @@ def _arm_layers(
     )
     plan: list[tuple[Any, _Admitted]] = []
     refused: dict[str, int] = {}
+    admit_for_topo = (
+        admit_fn
+        if isinstance(topo, str)
+        else (
+            lambda r, n: admit_fn(r, n, dp_size=getattr(topo, "dp_size", 1))
+            if "dp_size" in admit_fn.__code__.co_varnames
+            else admit_fn(r, n)
+        )
+    )
     for runner in target + drafter:
         if is_already_armed(runner._quant_method):
             continue
-        res = _admit_runner(runner, topo, admit_fn)
+        res = _admit_runner(runner, topo, admit_for_topo)
         if isinstance(res, str):
             refused[res] = refused.get(res, 0) + 1
         else:
@@ -2093,12 +2137,20 @@ def _arm_layers(
         repr((entries, len(target), len(drafter), buckets)).encode()
     ).hexdigest()[:16]
     mesh_index = -1 if isinstance(topo, str) else topo.mesh_index
-    _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
+    entry_msg = dict(sig=sig, mesh_index=mesh_index, armed=len(plan))
+    if active_gather is None:
+        _check_ranks_agree(entry_msg)
+    else:
+        _check_ranks_agree(entry_msg, gather_fn=active_gather)
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     if plan and ag_pairs > 0:
         assert not isinstance(topo, str)
-        places = _chip_places(topo)
+        places = (
+            _chip_places(topo)
+            if active_gather is None
+            else _chip_places(topo, gather_fn=active_gather)
+        )
         all_reduce.check_chip_pairs(places)
     if plan and envs.TPU_MOE_PREFILL_ROTATED_COLLECTIVES:
         assert not isinstance(topo, str)
@@ -2113,7 +2165,9 @@ def _arm_layers(
             if (ag_pairs or pieces)
             else _selftest(topo, uncovered, device)
         )
-        seen = _gather(dict(mesh_index=topo.mesh_index, failures=failures))
+        seen = (active_gather or _gather)(
+            dict(mesh_index=topo.mesh_index, failures=failures)
+        )
         if any(s["failures"] for s in seen):
             raise RuntimeError(
                 f"{log_tag}: the all-reduce self-test failed (per rank: mesh "
@@ -2137,6 +2191,8 @@ def _arm_layers(
         if mode == "all" or (mode == "drafter" and id(runner) not in known):
             statics = dataclasses.replace(statics, hbm_operands=True)
         setattr(layer.quant_method, op_attr, get_op_fn(topo.mesh, statics))
+        if on_arm_fn is not None:
+            on_arm_fn(runner, adm, topo)
         runner._shared_experts = None
         runner._forward_entry = runner._select_forward()
         runner.routed_scaling_factor = 1.0

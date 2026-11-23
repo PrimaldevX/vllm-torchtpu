@@ -150,6 +150,20 @@ def ep_device_ids() -> tuple[int, ...] | None:
     return tuple(rank_to_device_id[r] for r in ranks)
 
 
+def _keep_rank_order_for_dp_tp(ep_world: int) -> bool:
+    """Whether ``TPU_SMALL_ALL_REDUCE_DP_TP`` reshapes the EP mesh as ``(dp, tp)``."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_SMALL_ALL_REDUCE_DP_TP:
+        return False
+    try:
+        dp = int(parallel_state.get_dp_group().world_size)
+        tp = int(parallel_state.get_tp_group().world_size)
+    except (AssertionError, AttributeError, RuntimeError):
+        return False
+    return dp > 1 and tp > 1 and ep_world == dp * tp
+
+
 def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
     """EP rank at each index of the mesh `build_ep_mesh` builds.
 
@@ -180,7 +194,11 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
             f"Two EP ranks report the same TPU global device id: {device_ids}"
         )
     ep_ranks = range(len(device_ids))
-    if get_pcp_world_size() > 1 or get_dcp_world_size() > 1:
+    if (
+        get_pcp_world_size() > 1
+        or get_dcp_world_size() > 1
+        or _keep_rank_order_for_dp_tp(len(device_ids))
+    ):
         return tuple(ep_ranks)
     return tuple(sorted(ep_ranks, key=device_ids.__getitem__))
 

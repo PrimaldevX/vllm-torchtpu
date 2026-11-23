@@ -92,7 +92,7 @@ def owner_waves(num_cores: int, n: int, tile: int) -> list[list[int]]:
 def _kernel(
     idx_ref,
     rank_ref,
-    *refs,
+    *all_refs,
     n,
     axis,
     t,
@@ -102,7 +102,15 @@ def _kernel(
     waves,
     uv_heads,
     uv_scaled=False,
+    lane_axis=None,
+    has_lane=False,
 ):
+    if has_lane:
+        lane_ref, *refs = all_refs
+        my_lane = lane_ref[0]
+    else:
+        refs = all_refs
+        my_lane = jnp.int32(0) if lane_axis is not None else None
     wuvs_vmem = None
     if uv_heads and uv_scaled:
         (x_ref, wuv_hbm, wuvs_vmem, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf,
@@ -125,6 +133,11 @@ def _kernel(
     bsem = pltpu.get_barrier_semaphore()
     dn = (((1,), (0,)), ((), ()))
 
+    def peer_id(j):
+        if lane_axis is not None:
+            return {lane_axis: my_lane, axis: jnp.int32(j)}
+        return {axis: jnp.int32(j)}
+
     ws_copy = pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem)
     ws_copy.start()
 
@@ -136,9 +149,7 @@ def _kernel(
     for j in range(min(nbuf, n_tiles)):
         copy(j).start()
     for j in range(n):
-        pl.semaphore_signal(
-            bsem, 1, device_id={axis: jnp.int32(j)}, device_id_type=MESH
-        )
+        pl.semaphore_signal(bsem, 1, device_id=peer_id(j), device_id_type=MESH)
 
     if uv_heads:
         # The value up-projection of each head, as the bmm it replaces: the
@@ -190,7 +201,7 @@ def _kernel(
                 dst_ref=recv.at[me],
                 send_sem=rs_send,
                 recv_sem=rs_recv,
-                device_id={axis: jnp.int32(j)},
+                device_id=peer_id(j),
                 device_id_type=MESH,
             ).start()
 
@@ -238,7 +249,7 @@ def _kernel(
                 dst_ref=dst_me,
                 send_sem=ag_send,
                 recv_sem=ag_recv,
-                device_id={axis: jnp.int32(j)},
+                device_id=peer_id(j),
                 device_id_type=MESH,
             ).start()
 
@@ -251,7 +262,20 @@ def _kernel(
 
 
 @functools.cache
-def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=None):
+def _build(
+    m,
+    k,
+    n_out,
+    n_stack,
+    w_dtype,
+    x_dtype,
+    num_cores,
+    axis,
+    waves,
+    uv=None,
+    lane_axis=None,
+    has_lane=False,
+):
     """`uv` = (heads, latent width, latent dtype, W_UV dtype, scaled): the kernel
     takes the latent [m, heads * latent width] and W_UV [heads, latent width,
     k / heads] (plus W_UV_scale [1, k] f32 in VMEM when `scaled`) and projects it
@@ -302,9 +326,11 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
         waves=waves,
         uv_heads=heads,
         uv_scaled=uv_scaled,
+        lane_axis=lane_axis,
+        has_lane=has_lane,
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=2,
+        num_scalar_prefetch=3 if has_lane else 2,
         in_specs=in_specs,
         out_specs=vmem,
         scratch_shapes=scratch,
@@ -316,8 +342,7 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
         grid_spec=grid_spec,
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         name=(
-            f"fp8_{uv_tag}oproj_all_reduce{'_w' if waves else ''}"
-            f"_m{m}_k{k}_n{n_out}"
+            f"fp8_{uv_tag}oproj_all_reduce{'_w' if waves else ''}_m{m}_k{k}_n{n_out}"
         ),
     )
 
@@ -334,6 +359,18 @@ def _call_constrained(call, idx, rank, x, w_s2, w_stack):
     )
 
 
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_lane_constrained(call, idx, rank, lane, x, w_s2, w_stack):
+    return call(
+        idx,
+        rank,
+        lane,
+        x,
+        pltpu.with_memory_space_constraint(w_s2, pltpu.HBM),
+        pltpu.with_memory_space_constraint(w_stack, pltpu.HBM),
+    )
+
+
 def fp8_matmul_all_reduce_stacked(
     x,
     w_stack,
@@ -343,6 +380,8 @@ def fp8_matmul_all_reduce_stacked(
     *,
     num_cores,
     axis,
+    lane_axis=None,
+    lane=None,
     waves=False,
     max_m=MAX_M,
     limit_m=LIMIT_M,
@@ -353,21 +392,58 @@ def fp8_matmul_all_reduce_stacked(
     x bf16 [m <= max_m, k]; w_stack fp8_e4m3fn [L, k, n] (K-major); idx, rank int32 [1]
     (rank = this core's index on the axis, as data); w_s f32 [n] -> bf16 [m, n].
     """
+    if lane is not None and lane_axis is None:
+        raise ValueError("lane requires lane_axis")
     m, k = x.shape
     n_stack, _, n_out = w_stack.shape
     if not supports(m, k, n_out, num_cores, max_m, limit_m):
         raise ValueError(
             f"[{m}, {k}] x [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )
-    call = _build(m, k, n_out, n_stack, w_stack.dtype, x.dtype, num_cores, axis, waves)
+    has_lane = lane_axis is not None and lane is not None
+    call = _build(
+        m,
+        k,
+        n_out,
+        n_stack,
+        w_stack.dtype,
+        x.dtype,
+        num_cores,
+        axis,
+        waves,
+        None,
+        lane_axis,
+        has_lane,
+    )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
+    if has_lane:
+        return _call_lane_constrained(
+            call,
+            idx.astype(jnp.int32),
+            rank.astype(jnp.int32),
+            lane.astype(jnp.int32),
+            x,
+            w_s2,
+            w_stack,
+        )
     return _call_constrained(
         call, idx.astype(jnp.int32), rank.astype(jnp.int32), x, w_s2, w_stack
     )
 
 
 def fp8_matmul_all_reduce(
-    x, w_q, w_s, rank, *, num_cores, axis, waves=False, max_m=MAX_M, limit_m=LIMIT_M
+    x,
+    w_q,
+    w_s,
+    rank,
+    *,
+    num_cores,
+    axis,
+    lane_axis=None,
+    lane=None,
+    waves=False,
+    max_m=MAX_M,
+    limit_m=LIMIT_M,
 ):
     """`fp8_matmul_all_reduce_stacked` on one [k, n] weight."""
     return fp8_matmul_all_reduce_stacked(
@@ -378,6 +454,8 @@ def fp8_matmul_all_reduce(
         rank,
         num_cores=num_cores,
         axis=axis,
+        lane_axis=lane_axis,
+        lane=lane,
         waves=waves,
         max_m=max_m,
         limit_m=limit_m,
@@ -412,6 +490,19 @@ def _call_uv_constrained(call, idx, rank, x_lat, w_uv, w_s2, w_stack):
 
 
 @functools.partial(jax.jit, static_argnums=(0,))
+def _call_uv_lane_constrained(call, idx, rank, lane, x_lat, w_uv, w_s2, w_stack):
+    return call(
+        idx,
+        rank,
+        lane,
+        x_lat,
+        pltpu.with_memory_space_constraint(w_uv, pltpu.HBM),
+        pltpu.with_memory_space_constraint(w_s2, pltpu.HBM),
+        pltpu.with_memory_space_constraint(w_stack, pltpu.HBM),
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
 def _call_uv_scaled_constrained(call, idx, rank, x_lat, w_uv, w_uv_s2, w_s2, w_stack):
     return call(
         idx,
@@ -424,15 +515,34 @@ def _call_uv_scaled_constrained(call, idx, rank, x_lat, w_uv, w_uv_s2, w_s2, w_s
     )
 
 
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_uv_scaled_lane_constrained(
+    call, idx, rank, lane, x_lat, w_uv, w_uv_s2, w_s2, w_stack
+):
+    return call(
+        idx,
+        rank,
+        lane,
+        x_lat,
+        pltpu.with_memory_space_constraint(w_uv, pltpu.HBM),
+        w_uv_s2,
+        pltpu.with_memory_space_constraint(w_s2, pltpu.HBM),
+        pltpu.with_memory_space_constraint(w_stack, pltpu.HBM),
+    )
+
+
 def fp8_uv_matmul_all_reduce(
     x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype,
-    w_uv_scale=None, waves=False, max_m=MAX_M, limit_m=LIMIT_M,
+    lane_axis=None, lane=None, w_uv_scale=None, waves=False,
+    max_m=MAX_M, limit_m=LIMIT_M,
 ):  # fmt: skip
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
     with v = the per-head bmm of x_lat [m, heads * latent] and w_uv [heads, latent,
     k / heads] (optionally scaled by `w_uv_scale` `[heads, 1, v]` or `[heads, v]` in
     float32) rounded to out_dtype, inside a shard_map over that axis: the value
     up-projection, the output projection and its all-reduce in one kernel."""
+    if lane is not None and lane_axis is None:
+        raise ValueError("lane requires lane_axis")
     m, width = x_lat.shape
     heads, latent, v = w_uv.shape
     k, n_out = w_q.shape
@@ -450,13 +560,37 @@ def fp8_uv_matmul_all_reduce(
             f"[{m}, {width}] -> [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )
     scaled = w_uv_scale is not None
+    has_lane = lane_axis is not None and lane is not None
     uv = (heads, latent, jnp.dtype(x_lat.dtype).name, w_uv.dtype, scaled)
     call = _build(
-        m, k, n_out, 1, w_q.dtype, jnp.dtype(out_dtype), num_cores, axis, waves, uv
+        m,
+        k,
+        n_out,
+        1,
+        w_q.dtype,
+        jnp.dtype(out_dtype),
+        num_cores,
+        axis,
+        waves,
+        uv,
+        lane_axis,
+        has_lane,
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     if scaled:
         w_uv_s2 = w_uv_scale.reshape(1, k).astype(jnp.float32)
+        if has_lane:
+            return _call_uv_scaled_lane_constrained(
+                call,
+                jnp.zeros((1,), jnp.int32),
+                rank.astype(jnp.int32),
+                lane.astype(jnp.int32),
+                x_lat,
+                w_uv,
+                w_uv_s2,
+                w_s2,
+                w_q[None],
+            )
         return _call_uv_scaled_constrained(
             call,
             jnp.zeros((1,), jnp.int32),
@@ -464,6 +598,17 @@ def fp8_uv_matmul_all_reduce(
             x_lat,
             w_uv,
             w_uv_s2,
+            w_s2,
+            w_q[None],
+        )
+    if has_lane:
+        return _call_uv_lane_constrained(
+            call,
+            jnp.zeros((1,), jnp.int32),
+            rank.astype(jnp.int32),
+            lane.astype(jnp.int32),
+            x_lat,
+            w_uv,
             w_s2,
             w_q[None],
         )

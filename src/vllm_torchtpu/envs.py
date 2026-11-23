@@ -371,6 +371,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VOCAB_PARALLEL: bool = True
     TPU_SMALL_ALL_REDUCE_VALID_ROWS: bool = False
     TPU_SMALL_ALL_REDUCE_CHIP_PAIRS: int = 0
+    TPU_SMALL_ALL_REDUCE_DP_TP: bool = False
     TPU_FUSED_OPROJ_AR: bool = True
     TPU_FUSED_OPROJ_AR_WAVES: bool = True
     TPU_FUSED_OPROJ_AR_MAX_ROWS: int = 16
@@ -2710,6 +2711,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SMALL_ALL_REDUCE_CHIP_PAIRS": env_nonnegative_int(
         "TPU_SMALL_ALL_REDUCE_CHIP_PAIRS", 0
     ),
+    # With TPU_SMALL_ALL_REDUCE under DP > 1 and TP > 1 where the expert-parallel
+    # mesh spans DP x TP in contiguous per-DP-replica TP groups: reshape the mesh
+    # into a 2-D (dp_lane, tp) mesh so each DP replica's intra-replica TP
+    # all-reduces (including valid_rows, chip_pairs, and fused o_proj / W_UV +
+    # o_proj all-reduces) run the Pallas small-collective kernels instead of
+    # falling back to XLA's all-reduce. Default off.
+    "TPU_SMALL_ALL_REDUCE_DP_TP": env_bool("TPU_SMALL_ALL_REDUCE_DP_TP", False),
     # With TPU_SMALL_ALL_REDUCE and TPU_FP8_LINEAR_PALLAS: attention's o_proj at
     # decode (<= 16 rows, a measured fp8_skinny shape, TP group = the mesh) runs its
     # matmul and its TP all-reduce as one Pallas kernel

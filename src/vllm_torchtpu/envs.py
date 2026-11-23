@@ -403,6 +403,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     VLLM_TPU_DECODE_SKIP_PROMPT_COPY: bool = False
     TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS: int = 0
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
@@ -2965,6 +2966,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets on layers whose VMEM plan fits (default off keeps 16..96).
     "TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64": env_bool(
         "TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64", default=False
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: run moe_tp_decode_nvfp4 only at row
+    # counts up to this; larger calls (including calls that would pad up to a
+    # larger row bucket) take the op's grouped-matmul path and a psum, whose
+    # expert matmuls run on routed rows only. 0 (default) = every NVFP4 row
+    # bucket. NVFP4 layers only (TPU_MOE_TP_DECODE_MAX_ROWS caps both kernels).
+    "TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS", 0
     ),
     # With TPU_FUSED_OPROJ_AR: lift the 96-row hard cap on fp8_oproj_all_reduce /
     # fp8_uv_oproj_all_reduce to 128 rows when TPU_FUSED_OPROJ_AR_MAX_ROWS > 96.

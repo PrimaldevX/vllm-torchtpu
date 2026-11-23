@@ -14,6 +14,8 @@ and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major
     ``fused_moe_prefill_nvfp4_stage_a`` when ``FUSED_MOE_PREFILL_NVFP4_KERNEL``
     is enabled and admitted above the mode cutoff, else ``moe_tp_decode._tp_chain``
     plus ``lax.psum`` on the same K-major FP4 weights and 4D block scales.
+  - ``TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS`` (0 = off) caps the kernel's row
+    counts: calls above it (or padded above it) take the ``n > 96`` path.
   - With ``TPU_PREFILL_SEQ_PARALLEL=1`` and ``FUSED_MOE_PREFILL_NVFP4_KERNEL=1``,
     ``arm_token_split_op`` builds the ``own_rows`` split variant (``_split_body``),
     routing and quantizing each core's rows locally, all-gathering activations +
@@ -73,11 +75,20 @@ class _OpStatics(fp8_decode._OpStatics):
     split_meta: bool = True
     w2_n_chunk: int = 2048
     rows_above_64: bool = False
+    # TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS: the kernel runs only at row counts up
+    # to this (0: every row bucket); larger calls take the GMM path and a psum.
+    max_rows: int = 0
 
 
 def _row_buckets(rows_above_64: bool) -> tuple[int, ...]:
     """Decode row buckets enabled for ``moe_tp_decode_nvfp4``."""
     return kernel.EXTENDED_ROW_BUCKETS if rows_above_64 else kernel.ROW_BUCKETS
+
+
+def _row_cap_ok(m: int, max_rows: int) -> bool:
+    """Whether ``TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS`` (``max_rows``, 0 = no cap)
+    lets the kernel run an ``m``-row call."""
+    return max_rows <= 0 or m <= max_rows
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -184,15 +195,18 @@ def _admit(
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64)
     row_buckets = _row_buckets(rows_above_64)
+    max_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS)
 
     def _can_use_admit(*args, topk: int, n_ranks: int) -> bool:
-        return kernel.can_use_moe_tp_decode_nvfp4(
-            *args,
-            topk=topk,
-            n_ranks=n_ranks,
-            ag_pairs=ag_pairs,
-            exchange_pieces=exchange_pieces,
-            row_buckets=row_buckets,
+        return _row_cap_ok(args[0].shape[0], max_rows) and (
+            kernel.can_use_moe_tp_decode_nvfp4(
+                *args,
+                topk=topk,
+                n_ranks=n_ranks,
+                ag_pairs=ag_pairs,
+                exchange_pieces=exchange_pieces,
+                row_buckets=row_buckets,
+            )
         )
 
     def _build_statics(
@@ -250,6 +264,7 @@ def _admit(
             prefill_act_mode=prefill_act_mode,
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
             rows_above_64=rows_above_64,
+            max_rows=max_rows,
         )
 
     return fp8_decode._admit_common(
@@ -439,6 +454,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         row_buckets=row_buckets,
         can_use_fn=lambda x, scores, bias, *weights: (
             x.shape[0] in row_buckets
+            and _row_cap_ok(x.shape[0], statics.max_rows)
             and kernel.can_use_moe_tp_decode_nvfp4(
                 x,
                 scores,

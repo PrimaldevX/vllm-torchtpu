@@ -623,9 +623,7 @@ def _release_param_storage(param: torch.nn.Parameter | None) -> None:
     requantization completes.
     """
     if param is not None and param.data.numel() > 1:
-        param.data = torch.empty(
-            (1,), dtype=param.data.dtype, device=param.data.device
-        )
+        param.data = torch.empty((1,), dtype=param.data.dtype, device=param.data.device)
 
 
 def _process_fp8_moe_weights(
@@ -682,7 +680,7 @@ def _process_fp8_moe_weights(
             if out_dim % block_h != 0 or in_dim % block_w != 0:
                 raise ValueError(
                     "FP8 block quantized MoE weights must be divisible by the "
-                    f"checkpoint block size, got {name}.shape={tuple(weight.shape)} "
+                    f"checkpoint block size, got {name}.shape={tuple(weight_shape)} "
                     f"and block_size={weight_block_size}."
                 )
 
@@ -1243,10 +1241,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             f"w2_scale={list(layer.w2_weight_scale_inv.shape)}, "
             f"requant_block_size={scale_desc}"
         )
-        setattr(
-            layer,
-            "_tpu_moe_weights_requanted",
-            (requant_dtype_name, requant_block_size, scale_desc),
+        layer._tpu_moe_weights_requanted = (
+            requant_dtype_name,
+            requant_block_size,
+            scale_desc,
         )
         return True
 
@@ -1261,8 +1259,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         activation_str = self._tpu_activation_str
         assert activation_str is not None
         is_mtp_layer = _is_mtp_moe_layer(self.prefix)
-        requant_dtype_name, requant_block_size, scale_desc = getattr(
-            layer, "_tpu_moe_weights_requanted"
+        requant_dtype_name, requant_block_size, scale_desc = (
+            layer._tpu_moe_weights_requanted
         )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)

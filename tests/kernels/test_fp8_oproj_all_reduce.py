@@ -273,9 +273,7 @@ def _worker():
     w_q8 = rng.integers(-2, 3, (n8, k8, N_OUT)).astype(F8)
     w_s8 = rng.uniform(2.0**-8, 2.0**-6, (n8, N_OUT)).astype(np.float32)
     w_uv_fp8 = rng.integers(-4, 5, (n8, heads8, LATENT, v8)).astype(F8)
-    w_uv_s_3d = (2.0 ** rng.integers(-7, -3, (n8, heads8, 1, v8))).astype(
-        jnp.bfloat16
-    )
+    w_uv_s_3d = (2.0 ** rng.integers(-7, -3, (n8, heads8, 1, v8))).astype(jnp.bfloat16)
     w_uv_s_2d = w_uv_s_3d.reshape(n8, heads8, v8).astype(jnp.float32)
 
     def kernel8(r, x, w, s):

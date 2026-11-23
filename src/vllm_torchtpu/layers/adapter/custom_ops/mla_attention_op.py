@@ -86,6 +86,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackendImpl,
     VllmTPUDeepseekV32IndexerBackend,
     _retain_buffers,
+    sparse_flat_q_enabled,
     uses_query_replication,
     uv_before_merge_runs,
 )
@@ -3746,13 +3747,15 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if q_rope_table is not None:
                 # The raw q head view (q_pe un-roped) + the rope table; under
                 # TPU_MLA_ABSORB_FULL_Q or TPU_MLA_SPARSE_FLAT_Q, q [T, H * 256]
-                # twice (2-D marks it).
+                # twice (2-D marks it). A TurboQuant KV cache layer keeps the
+                # per-head view: sparse_flat_q_enabled is False there.
                 if (
                     not absorb_full_q
                     and not fused_qb
                     and envs.TPU_MLA_SPARSE_FLAT_Q
                     and topk_indices is not None
                     and envs.TPU_MLA_SPARSE_SPLIT_Q
+                    and sparse_flat_q_enabled(self.mla_attn)
                 ):
                     q_flat_2d = q_flat.view(
                         -1, self.num_heads * self.dcp_group_size * self.qk_head_dim

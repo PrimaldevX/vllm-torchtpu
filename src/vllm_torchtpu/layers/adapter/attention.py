@@ -195,6 +195,29 @@ def uv_before_merge_runs(layer, num_tokens: int, use_qrep: bool) -> bool:
     )
 
 
+def sparse_flat_q_enabled(layer: Any) -> bool:
+    """Whether TPU_MLA_SPARSE_FLAT_Q applies to the sparse MLA of ``layer``.
+
+    The flag hands the sparse kernel the 2-D q `[T, H * 256]` as the q
+    projection wrote it. The TurboQuant kernel loads q per head (`[H, 512]`
+    and `[H, 128]` blocks of the 3-D view), so on a TurboQuant KV cache layer
+    the flag is a no-op, warned once, and q keeps its per-head view, as with
+    the flag off. Every other cache keeps the flag as set.
+    """
+    if not envs.TPU_MLA_SPARSE_FLAT_Q:
+        return False
+    cache_dtype = getattr(layer, "kv_cache_dtype", None)
+    if turboquant.is_turboquant_kv_cache_dtype(cache_dtype):
+        logger.warning_once(
+            "TPU_MLA_SPARSE_FLAT_Q is ignored on the TurboQuant KV cache "
+            "(kv_cache_dtype=%s): its sparse MLA kernel takes the per-head "
+            "3-D q.",
+            cache_dtype,
+        )
+        return False
+    return True
+
+
 def _keep_input_fn(a: jax.Array, b: jax.Array) -> jax.Array:
     del b
     return a
@@ -3033,7 +3056,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # Off the kernel, view q per head (the raw q head view, as before).
         full_q = (
             envs.TPU_MLA_ABSORB_FULL_Q
-            and not envs.TPU_MLA_SPARSE_FLAT_Q
+            and not sparse_flat_q_enabled(layer)
             and q_nope.dim() == 2
         )
         if full_q and not (q_nope.device.type == "tpu" and w_uk_t_scale is None):

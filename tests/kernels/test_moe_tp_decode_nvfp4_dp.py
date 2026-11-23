@@ -229,6 +229,8 @@ def test_glm52_dp2_ep4tp4_vmem_plan_and_admission_up_to_192(monkeypatch, b2_bloc
                 row_gather=rg,
             )
             assert plan is not None and plan[2] <= cap
+            if b2_block == 512 and not rg:
+                assert plan[0] == (4 if m <= 144 else 3)
     # Above 192 (e.g. M_total = 256) is rejected by can_use so _op_body falls back.
     assert not nvfp4_pkg.can_use_moe_tp_decode_nvfp4(
         *_shapes_for(256, cfg),
@@ -608,6 +610,15 @@ def test_dp2_tp8_ep4tp4_16dev_above_96_fallback(dp16_numerical_results, m_rep):
         assert rep["rel_l2_f32"] < 0.05, (m_rep, d, rep)
 
 
+@pytest.mark.parametrize("m_tot", [16, 32, 48, 64, 96, 128, 160, 192])
+def test_dense_row_gather_false_reused_xq_16dev_bit_identity(
+    dp16_numerical_results, m_tot
+):
+    got = dp16_numerical_results["dense_16dev_bit_identity"][str(m_tot)]
+    assert got["all_16_partials_bitwise_equal"] is True, (m_tot, got)
+    assert got["all_16_reduced_bitwise_equal"] is True, (m_tot, got)
+
+
 # ---------------------------------------------------------------------------
 # 3. Deviceless tpu7x:2x2x2 AoT Compilation + LLO Bundle Inspection
 # ---------------------------------------------------------------------------
@@ -620,6 +631,23 @@ def test_deviceless_tpu7x_2x2x2_glm52_dp2_ep4tp4_aot_and_llo_bundles(
     entry = tpu7x_dp_aot_results[f"mrep_{m_rep}"]
     assert entry["compiled"] is True, entry
     assert entry["has_rg_kernel"] is True, entry
+    assert entry["num_partitions_16"] is True, entry
+    assert entry["spill_bytes"] == 0, entry
+    assert entry["vmem_to_hbm_spills"] == 0, entry
+    assert entry["llo_bundles"] > 0, entry
+
+
+@pytest.mark.parametrize(
+    "m_tot,want_nb",
+    [(96, 4), (128, 4), (160, 3), (192, 3)],
+)
+def test_deviceless_tpu7x_2x2x2_glm52_dp2_ep4tp4_dense_nb_and_zero_spills(
+    tpu7x_dp_aot_results, m_tot, want_nb
+):
+    entry = tpu7x_dp_aot_results[f"dense_m_{m_tot}"]
+    assert entry["compiled"] is True, entry
+    assert entry["has_dense_kernel"] is True, entry
+    assert entry["nb"] == want_nb, entry
     assert entry["num_partitions_16"] is True, entry
     assert entry["spill_bytes"] == 0, entry
     assert entry["vmem_to_hbm_spills"] == 0, entry
@@ -1026,7 +1054,7 @@ def _numerical_worker() -> None:
         m = int(x_np.shape[0])
         e0_val = int(e0_per_rank[rk])
         e_pad = 128
-        nb = 4 if m <= 128 else 2
+        nb = 4 if m <= 144 else (3 if not row_gather else (3 if m == 160 else 2))
         rows = m + 8 if row_gather else m
         shared_dt = jnp.bfloat16 if m > 128 else np.float32
         captured: list[np.ndarray] = []
@@ -1058,6 +1086,7 @@ def _numerical_worker() -> None:
             shared_sem, hit_sem, rg_sem = _FakeSem((4,)), _FakeSem((1,)), _FakeSem((1,))
             rg = (
                 [
+                    _FakeRef(np.array(jnp.zeros((m, h), jnp.float8_e4m3fn), copy=True)),
                     _FakeRef(
                         np.full(
                             (nvfp4_kernel_impl._rg_slots(m) + 1, e_pad), -1, np.int32
@@ -1099,11 +1128,10 @@ def _numerical_worker() -> None:
                 _FakeRef(np.zeros((1, 2 * fs), np.float32)),
                 _FakeRef(np.array(jnp.zeros((fs, h), jnp.float8_e4m3fn), copy=True)),
                 _FakeRef(np.zeros((1, h), np.float32)),
-                _FakeRef(np.array(jnp.zeros((m, h), jnp.float8_e4m3fn), copy=True)),
                 _FakeRef(
                     np.full((rows, h), np.nan, np.float32)
                     if row_gather
-                    else np.array(jnp.zeros((m, h), jnp.float8_e4m3fn), copy=True)
+                    else np.array(jnp.full((m, h), 3.0, jnp.float8_e4m3fn), copy=True)
                 ),
                 _FakeRef(np.full((b13, rows, 128), np.nan, np.float32)),
                 _FakeRef(owner),
@@ -1139,17 +1167,80 @@ def _numerical_worker() -> None:
             ar_mod.epilogue = orig_epi
             nvfp4_kernel_impl.jnp = orig_jnp
 
+    mesh_cpu16 = Mesh(np.asarray(jax.devices()[:WORLD]), ("d",))
+    sh_cpu16 = NamedSharding(mesh_cpu16, P("d"))
+
+    @jax.jit
+    def _reduce_16dev(partials_16, nv_in):
+        def _body(p_loc, nv_s):
+            gathered = lax.all_gather(p_loc, "d", axis=0, tiled=False)
+            summed = jnp.sum(gathered.astype(jnp.float32), axis=0).astype(jnp.bfloat16)
+            valid = (jnp.arange(p_loc.shape[0], dtype=jnp.int32) < nv_s.reshape(()))[
+                :, None
+            ]
+            return jnp.where(valid, summed, jnp.zeros_like(summed))
+
+        return jax.shard_map(
+            _body, mesh=mesh_cpu16, in_specs=(P("d"), P()), out_specs=P("d")
+        )(partials_16, nv_in)
+
     jax_partial_jit = jax.jit(_jax_single_rank_partial)
     kernel_parity: dict[str, bool] = {}
+    dense_16dev_bit_identity: dict[str, dict[str, bool]] = {}
+    dense_16dev_buckets = {16, 32, 48, 64, 96, 128, 160, 192}
     for m_tot in nvfp4_pkg.DP_ROW_BUCKETS:
         nv_probe = m_tot - 5 if m_tot in (48, 160, 192) else m_tot
-        rk_probe = (m_tot // 16) % WORLD
-        t_idx = rk_probe % TP
         x_p_f = rng.standard_normal((m_tot, h)).astype(np.float32)
         sc_p_f = (1.0 / (1.0 + np.exp(-(x_p_f @ gate_np.T)))).astype(np.float32)
         x_p = np.array(jnp.asarray(x_p_f, jnp.bfloat16), copy=True)
-        kd = _run_real_kernel_cpu(x_p, sc_p_f, nv_probe, rk_probe, row_gather=False)
-        kr = _run_real_kernel_cpu(x_p, sc_p_f, nv_probe, rk_probe, row_gather=True)
+        if m_tot in dense_16dev_buckets:
+            kd_all = np.concatenate(
+                [
+                    _run_real_kernel_cpu(x_p, sc_p_f, nv_probe, rk, row_gather=False)
+                    for rk in range(WORLD)
+                ],
+                axis=0,
+            )
+            kr_all = np.concatenate(
+                [
+                    _run_real_kernel_cpu(x_p, sc_p_f, nv_probe, rk, row_gather=True)
+                    for rk in range(WORLD)
+                ],
+                axis=0,
+            )
+            red_d = np.asarray(
+                jax.block_until_ready(
+                    _reduce_16dev(
+                        jax.device_put(jnp.asarray(kd_all), sh_cpu16),
+                        jnp.int32(nv_probe),
+                    )
+                )
+            )
+            red_r = np.asarray(
+                jax.block_until_ready(
+                    _reduce_16dev(
+                        jax.device_put(jnp.asarray(kr_all), sh_cpu16),
+                        jnp.int32(nv_probe),
+                    )
+                )
+            )
+            part_eq = bool(
+                np.array_equal(kd_all.view(np.uint16), kr_all.view(np.uint16))
+            )
+            red_eq = bool(np.array_equal(red_d.view(np.uint16), red_r.view(np.uint16)))
+            assert part_eq and red_eq, f"16-CPU dense bit mismatch at m={m_tot}"
+            dense_16dev_bit_identity[str(m_tot)] = dict(
+                all_16_partials_bitwise_equal=part_eq,
+                all_16_reduced_bitwise_equal=red_eq,
+            )
+            rk_probe = (m_tot // 16) % WORLD
+            kd = kd_all.reshape(WORLD, m_tot, h)[rk_probe]
+            kr = kr_all.reshape(WORLD, m_tot, h)[rk_probe]
+        else:
+            rk_probe = (m_tot // 16) % WORLD
+            kd = _run_real_kernel_cpu(x_p, sc_p_f, nv_probe, rk_probe, row_gather=False)
+            kr = _run_real_kernel_cpu(x_p, sc_p_f, nv_probe, rk_probe, row_gather=True)
+        t_idx = rk_probe % TP
         kj = np.asarray(
             jax_partial_jit(
                 jnp.asarray(x_p),
@@ -1386,7 +1477,10 @@ def _numerical_worker() -> None:
             assert np.array_equal(out_p.view(np.uint16), out_r.view(np.uint16))
         return out_d, out_r, races_r
 
-    results: dict[str, Any] = {"kernel_parity": kernel_parity}
+    results: dict[str, Any] = {
+        "kernel_parity": kernel_parity,
+        "dense_16dev_bit_identity": dense_16dev_bit_identity,
+    }
 
     # A. Decode buckets M_rep = 16, 32, 48, 64, 80, 96 (M_total = 32..192).
     for m_rep in (16, 32, 48, 64, 80, 96):
@@ -1568,9 +1662,19 @@ def _aot_worker() -> None:
             )
         )
 
-        def compile_mrep(m_rep: int):
+        import dataclasses
+
+        dense_statics = dataclasses.replace(statics, row_gather=False)
+        dense_body = moe_tp_decode_nvfp4._op_body(dense_statics, WORLD, "d")
+        dense_fn = jax.jit(
+            jax.shard_map(
+                dense_body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+            )
+        )
+
+        def compile_mrep(m_rep: int, target_fn=fn):
             compiled = (
-                fn.trace(
+                target_fn.trace(
                     S((WORLD * m_rep, h), jnp.bfloat16, sharding=sh),
                     S((WORLD * m_rep, e), jnp.float32, sharding=sh),
                     S((e,), jnp.float32, sharding=rep),
@@ -1628,6 +1732,54 @@ def _aot_worker() -> None:
                 spill_bytes=int(getattr(mem, "host_temp_size_in_bytes", 0)),
                 vmem_to_hbm_spills=vmem_to_hbm_spills,
                 llo_bundles=bundles,
+            )
+
+        for m_rep in (48, 64, 80, 96):
+            m_tot = DP * m_rep
+            mem_d, hlo_d = compile_mrep(m_rep, target_fn=dense_fn)
+            nb_m = re.search(
+                rf"moe_tp_decode_nvfp4-e_{el}-m_{m_tot}-h_{h}-i_{i}-g_1-fs_{fs}-nb_(\d+)-n_{WORLD}[^\s\"]*",
+                hlo_d,
+            )
+            found_name = nb_m.group(0) if nb_m else ""
+            found_nb = int(nb_m.group(1)) if nb_m else 0
+            sched_d = sorted(
+                p
+                for p in glob.glob(
+                    f"{llo_dir}/*moe_tp_decode_nvfp4-e_{el}-m_{m_tot}-*schedule-analysis_final_bundles.txt"
+                )
+                if "-rg" not in os.path.basename(p)
+            )
+            final_d = sorted(
+                p
+                for p in glob.glob(
+                    f"{llo_dir}/*moe_tp_decode_nvfp4-e_{el}-m_{m_tot}-*final_bundles.txt"
+                )
+                if "-rg" not in os.path.basename(p)
+            )
+            bundles_d = 0
+            if sched_d:
+                with open(sched_d[-1]) as fh:
+                    for ln in fh:
+                        if "total scheduled bundles:" in ln:
+                            bundles_d = int(ln.strip().split()[-1])
+                            break
+            spills_d = 0
+            if final_d:
+                with open(final_d[-1]) as fh:
+                    for ln in fh:
+                        if "dma.vmem_to_hbm" in ln and "spill" in ln.lower():
+                            spills_d += 1
+            out[f"dense_m_{m_tot}"] = dict(
+                compiled=True,
+                m_total=m_tot,
+                nb=found_nb,
+                kernel_name=found_name,
+                has_dense_kernel=bool(found_name) and "-rg" not in found_name,
+                num_partitions_16="num_partitions=16" in hlo_d,
+                spill_bytes=int(getattr(mem_d, "host_temp_size_in_bytes", 0)),
+                vmem_to_hbm_spills=spills_d,
+                llo_bundles=bundles_d,
             )
 
         mem_12, hlo_12 = compile_mrep(12)

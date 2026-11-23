@@ -153,8 +153,7 @@ def _vmem_plan(
         + t((1, 2 * shared_inter), f32)
         + t((shared_inter, h), FP8)  # shared down
         + t((1, h), f32)
-        + t((m, h), FP8)  # sxq (per row)
-        + t((rows, h), f32 if row_gather else FP8)  # xq (per 512-col block)
+        + t((rows, h), f32 if row_gather else FP8)  # xq (also sxq when dense)
         + t((h // _Q_BLOCK, rows, info.num_lanes), f32)  # xs
         + t((rows, h), f32)  # owner
         + t((m, h), shared_dt)  # shared
@@ -162,7 +161,10 @@ def _vmem_plan(
         + t((4, e_pad), jnp.int32)  # hits_v
     )
     if row_gather:
-        fixed += t((_rg_slots(m) + 1, e_pad), jnp.int32)  # group table
+        fixed += (
+            t((m, h), FP8)  # sxq (per row; row_gather xq is f32)
+            + t((_rg_slots(m) + 1, e_pad), jnp.int32)  # group table
+        )
     slot = (
         t((h // _PACK4, group * 2 * i), u32)
         + t((group, i // _PACK4, h), u32)
@@ -606,7 +608,6 @@ def _kernel(
     ss13_ref,
     sw2_ref,
     ss2_ref,
-    sxq_ref,
     xq_ref,
     xs_ref,
     owner_ref,
@@ -629,10 +630,11 @@ def _kernel(
     w2_n_chunk: int = _W2_N_CHUNK,
     row_gather: bool = False,
 ):
-    # row_gather: the group table (VMEM, SMEM) and its DMA semaphore come
-    # first in *ar_scr; xq_ref holds x's FP8 values as f32, and xq_ref,
-    # xs_ref, owner_ref and wtab_ref hold one dummy 8-row group past row m.
-    rg_scr, ar_scr = (ar_scr[:3], ar_scr[3:]) if row_gather else ((), ar_scr)
+    # row_gather: sxq (VMEM), the group table (VMEM, SMEM), and its DMA
+    # semaphore come first in *ar_scr; xq_ref holds x's FP8 values as f32, and
+    # xq_ref, xs_ref, owner_ref and wtab_ref hold one dummy 8-row group past
+    # row m. Dense (not row_gather) reuses xq_ref for sxq before quantizing xq.
+    rg_scr, ar_scr = (ar_scr[:4], ar_scr[4:]) if row_gather else ((), ar_scr)
     all_reduce.prologue(ar_spec)
     w1_u32 = w1_hbm.bitcast(jnp.uint32)
     w2_u32 = w2_hbm.bitcast(jnp.uint32)
@@ -697,13 +699,15 @@ def _kernel(
         # From the final routing table; on its way to SMEM while the shared
         # expert and the x quantization run. The dummy group's routing rows
         # are zero, so its rows get coefficient 0 like any unrouted row.
-        grp_v_ref, grp_s_ref, grp_sem = rg_scr
+        sxq_ref, grp_v_ref, grp_s_ref, grp_sem = rg_scr
         wtab_ref[pl.ds(m, _GROUP), :] = jnp.zeros(
             (_GROUP, wtab_ref.shape[1]), jnp.float32
         )
         _store_group_table(wtab_main[...], grp_v_ref)
         grp_copy = pltpu.make_async_copy(grp_v_ref, grp_s_ref, grp_sem.at[0])
         grp_copy.start()
+    else:
+        sxq_ref = xq_ref
 
     def compact(e, cnt):
         e_pad = hits_s_ref.shape[1]
@@ -1036,6 +1040,7 @@ def moe_tp_decode_nvfp4(
     rows = m + _GROUP if row_gather else m
     rg_scratch = (
         [
+            pltpu.VMEM((m, h), FP8),
             pltpu.VMEM((_rg_slots(m) + 1, e_pad), jnp.int32),
             pltpu.SMEM((_rg_slots(m) + 1, e_pad), jnp.int32),
             pltpu.SemaphoreType.DMA((1,)),
@@ -1117,7 +1122,6 @@ def moe_tp_decode_nvfp4(
                 pltpu.VMEM((1, 2 * shared_inter), jnp.float32),
                 pltpu.VMEM((shared_inter, h), FP8),
                 pltpu.VMEM((1, h), jnp.float32),
-                pltpu.VMEM((m, h), FP8),
                 pltpu.VMEM((rows, h), jnp.float32 if row_gather else FP8),
                 pltpu.VMEM((h // _Q_BLOCK, rows, info.num_lanes), jnp.float32),
                 pltpu.VMEM((rows, h), jnp.float32),

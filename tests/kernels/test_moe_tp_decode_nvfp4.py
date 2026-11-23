@@ -972,7 +972,6 @@ def test_cpu_kernel_fast_vs_slow_bitwise_and_dma_invariants(monkeypatch):
                 _FakeRef(np.array(jnp.zeros((fs, h), FP8), copy=True)),
                 _FakeRef(np.zeros((1, h), np.float32)),
                 _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
-                _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
                 _FakeRef(np.zeros((h // Q_BLOCK, m, 128), np.float32)),
                 _FakeRef(np.zeros((m, h), np.float32)),
                 _FakeRef(np.zeros((m, h), np.float32)),
@@ -4683,7 +4682,7 @@ def test_ep4xtp2_adaptive_nb_ag_pairs_and_fp8_requant_bridge(monkeypatch):
         (16, 3),
         (32, 3),
         (48, 3),
-        (64, 2),
+        (64, 3),
         (80, 2),
         (96, 2),
     ):

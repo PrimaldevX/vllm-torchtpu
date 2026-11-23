@@ -632,6 +632,7 @@ def _run_cpu_kernel(cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chun
     if row_gather:
         slots = nvfp4_kernel_impl._rg_slots(m)
         rg = [
+            _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
             _FakeRef(np.full((slots + 1, _E_PAD), -7, np.int32)),
             _FakeRef(np.full((slots + 1, _E_PAD), -7, np.int32)),
             rg_sem,
@@ -658,7 +659,6 @@ def _run_cpu_kernel(cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chun
         _FakeRef(np.zeros((1, 2 * _FS), np.float32)),
         _FakeRef(np.array(jnp.zeros((_FS, h), FP8), copy=True)),
         _FakeRef(np.zeros((1, h), np.float32)),
-        _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
         _FakeRef(
             np.full((rows, h), np.nan, np.float32)
             if row_gather

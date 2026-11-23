@@ -161,19 +161,22 @@ def test_supported_geometries_and_validation():
     assert not comb.online_lse_combine_supported(16, 4, 2, 256, mode="pairs")
     assert comb.online_lse_combine_supported(16, 4, 2, 256, mode="flat")
     assert not comb.online_lse_combine_supported(16, 64, 16, 256, mode="unknown")
-    # Header capacity: tokens * local <= 8 * vdim -> 96 * 16 = 1536 > 8 * 128.
-    assert not comb.online_lse_combine_supported(96, 256, 16, 128, mode="pairs")
-    # Single pass only: buckets above MAX_COMBINE_TOKENS keep the XLA merge.
-    for tokens in (112, 128, 192, 256, 512):
+    # Header capacity across max 4 chunks (64 tokens/chunk): 64 * 32 = 2048 > 8 * 128.
+    assert not comb.online_lse_combine_supported(256, 512, 16, 128, mode="pairs")
+    # Chunked up to MAX_COMBINE_TOKENS = 256; buckets above 256 keep the XLA merge.
+    for tokens in (112, 128, 192, 256):
+        for mode in ("pairs", "flat"):
+            assert comb.online_lse_combine_supported(tokens, 64, 16, 512, mode=mode)
+    for tokens in (272, 512):
         for mode in ("pairs", "flat"):
             assert not comb.online_lse_combine_supported(tokens, 64, 16, 512, mode=mode)
-    # VMEM budget: 128 heads over 16 cores fit at 32 tokens but not at 96
-    # (about 39 MB of buffers against 80% of the 32 MiB scoped limit) unless
+    # VMEM budget: 256 heads over 16 cores (local=16) fit at 32 tokens (or up to
+    # 128 in 4x32 chunks) but not at 256 (4x64 needs ~39 MB > 80% of 32 MiB) unless
     # the kernel is compiled with a larger limit.
-    assert comb.online_lse_combine_supported(32, 128, 16, 512, mode="flat")
-    assert not comb.online_lse_combine_supported(96, 128, 16, 512, mode="flat")
+    assert comb.online_lse_combine_supported(32, 256, 16, 512, mode="flat")
+    assert not comb.online_lse_combine_supported(256, 256, 16, 512, mode="flat")
     assert comb.online_lse_combine_supported(
-        96, 128, 16, 512, mode="flat", vmem_limit_bytes=64 * 1024 * 1024
+        256, 256, 16, 512, mode="flat", vmem_limit_bytes=64 * 1024 * 1024
     )
 
     part = jnp.zeros((16, 64, 256), jnp.bfloat16)
@@ -196,12 +199,12 @@ def test_geometry_supported_bounds_every_admitted_bucket():
     for mode in ("pairs", "flat"):
         assert comb.online_lse_combine_geometry_supported(64, 16, 512, mode=mode)
         assert comb.online_lse_combine_geometry_supported(64, 8, 512, mode=mode)
-        # 128 heads over 16 cores fit at 32 tokens but not at the largest
-        # admitted bucket, so trace-time dispatch keeps the XLA merge.
-        assert comb.online_lse_combine_supported(32, 128, 16, 512, mode=mode)
-        assert not comb.online_lse_combine_geometry_supported(128, 16, 512, mode=mode)
-        # Header capacity at the largest bucket: 96 * 16 > 8 * 128.
-        assert not comb.online_lse_combine_geometry_supported(256, 16, 128, mode=mode)
+        # 256 heads over 16 cores fit at 32 tokens (single-pass) but not at the
+        # largest admitted bucket (256 = 4x64), so trace-time dispatch keeps XLA.
+        assert comb.online_lse_combine_supported(32, 256, 16, 512, mode=mode)
+        assert not comb.online_lse_combine_geometry_supported(256, 16, 512, mode=mode)
+        # Header capacity at the largest bucket (4x64): 64 * 32 > 8 * 128.
+        assert not comb.online_lse_combine_geometry_supported(512, 16, 128, mode=mode)
     assert not comb.online_lse_combine_geometry_supported(12, 3, 256, mode="pairs")
     assert comb.online_lse_combine_geometry_supported(12, 3, 256, mode="flat")
     assert not comb.online_lse_combine_geometry_supported(64, 16, 512, mode="unknown")
@@ -226,7 +229,7 @@ def test_trace_time_gate_keeps_the_token_count_dynamic():
             return y + 1
         return y - 1
 
-    for tokens, want in ((16, 3.0), (32, 2.0), (96, 2.0), (192, 0.0)):
+    for tokens, want in ((16, 3.0), (32, 2.0), (96, 2.0), (192, 2.0), (512, 0.0)):
         torch._dynamo.reset()
         x = torch.ones(tokens)
         torch._dynamo.mark_dynamic(x, 0)
@@ -337,13 +340,13 @@ def test_adapter_env_gate_and_uv_compat(monkeypatch):
 
     monkeypatch.setenv("TPU_DCP_ONLINE_LSE_COMBINE", "pairs")
     # Non-multiple-of-16 buckets (24, 40, 56, 72, 88), tiny buckets (<=8),
-    # oversized buckets (>96), and float32 partials must return False so
+    # prefill buckets (>256), and float32 partials must return False so
     # send_layout / oproj_all_reduce / vspace_fused are not disabled when the
     # kernel cannot run.
-    for t in (1, 4, 8, 24, 40, 56, 72, 88, 128, 256):
+    for t in (1, 4, 8, 24, 40, 56, 72, 88, 272, 512):
         assert not cp.online_lse_combine_applies(t, True, num_heads=64, vdim=512)
     assert cp.online_lse_combine_applies(48, True, num_heads=64, vdim=512)
-    for t in TOKEN_BUCKETS:
+    for t in (*TOKEN_BUCKETS, 128, 256):
         assert cp.online_lse_combine_applies(t, True, num_heads=64, vdim=512)
         assert not cp.online_lse_combine_applies(
             t, True, num_heads=64, vdim=128, combine_dtype=torch.float32
@@ -378,12 +381,47 @@ def test_adapter_gate_traces_under_torch_compile(monkeypatch):
             return y + 1
         return y - 1
 
-    for tokens, want in ((16, 3.0), (32, 2.0), (96, 2.0), (192, 0.0)):
+    for tokens, want in ((16, 3.0), (32, 2.0), (96, 2.0), (192, 2.0), (512, 0.0)):
         torch._dynamo.reset()
         x = torch.ones(tokens)
         torch._dynamo.mark_dynamic(x, 0)
         compiled = torch.compile(route, fullgraph=True, backend="eager")
         assert float(compiled(x)[0]) == want
+
+
+@pytest.mark.parametrize(
+    "tokens,num_cores,local",
+    [(64, 8, 8), (80, 8, 8), (96, 16, 4), (96, 8, 16), (32, 4, 3)],
+)
+def test_header_pack_and_batched_weight_unpack_roundtrip(tokens, num_cores, local):
+    """Fast transpose-free header packing and batched 16-way weight unpacking
+    round-trip every (token, local_head) scalar bit-for-bit across single-block,
+    multi-block (96 * 16 = 1536 > 1024), and non-power-of-two `local` shapes."""
+    rng = np.random.default_rng(tokens + num_cores + local)
+    lse = rng.standard_normal((tokens, num_cores * local)).astype(np.float32)
+    part_rows = tokens * local
+    n_chunks = -(-part_rows // 128)
+    used_blocks = -(-n_chunks // 8)
+
+    def kernel(lse_ref, out_ref):
+        hdrs_i16 = comb._pack_all_lse_headers(
+            lse_ref[...], tokens, num_cores, local, used_blocks
+        )
+        hdrs_f32 = [pltpu.bitcast(h, jnp.float32) for h in hdrs_i16]
+        cols = comb._unpack_weight_headers(hdrs_f32, part_rows, used_blocks)
+        for d in range(num_cores):
+            out_ref[d] = cols[d]
+
+    got = np.asarray(
+        pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((num_cores, part_rows, 1), jnp.float32),
+            interpret=pltpu.InterpretParams(),
+        )(jnp.asarray(lse))
+    )
+    for d in range(num_cores):
+        want = lse[:, d * local : (d + 1) * local].reshape(part_rows, 1)
+        np.testing.assert_array_equal(got[d], want)
 
 
 def _run_16cpu_worker() -> dict:

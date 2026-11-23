@@ -16,6 +16,10 @@ and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major
     plus ``lax.psum`` on the same K-major FP4 weights and 4D block scales.
   - ``TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS`` (0 = off) caps the kernel's row
     counts: calls above it (or padded above it) take the ``n > 96`` path.
+  - ``TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER=1`` runs the kernel's row-gathered
+    schedule (each expert's matmuls on the 8-row groups routed to it; same
+    output bits) at row counts from ``TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS``
+    (default 48) whose VMEM plan fits, the dense schedule elsewhere.
   - With ``TPU_PREFILL_SEQ_PARALLEL=1`` and ``FUSED_MOE_PREFILL_NVFP4_KERNEL=1``,
     ``arm_token_split_op`` builds the ``own_rows`` split variant (``_split_body``),
     routing and quantizing each core's rows locally, all-gathering activations +
@@ -78,6 +82,11 @@ class _OpStatics(fp8_decode._OpStatics):
     # TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS: the kernel runs only at row counts up
     # to this (0: every row bucket); larger calls take the GMM path and a psum.
     max_rows: int = 0
+    # TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER(_MIN_ROWS): the kernel's row-gathered
+    # schedule at row counts from row_gather_min_rows where it fits VMEM.
+    # Same output bits.
+    row_gather: bool = False
+    row_gather_min_rows: int = 48
 
 
 def _row_buckets(rows_above_64: bool) -> tuple[int, ...]:
@@ -265,6 +274,8 @@ def _admit(
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
             rows_above_64=rows_above_64,
             max_rows=max_rows,
+            row_gather=bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER),
+            row_gather_min_rows=int(envs.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS),
         )
 
     return fp8_decode._admit_common(
@@ -447,12 +458,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             *prequant,
         )
 
-    return fp8_decode._make_op_body(
-        statics,
-        n_ranks,
-        axis,
-        row_buckets=row_buckets,
-        can_use_fn=lambda x, scores, bias, *weights: (
+    def _can_use(x, scores, bias, *weights, row_gather: bool = False) -> bool:
+        return (
             x.shape[0] in row_buckets
             and _row_cap_ok(x.shape[0], statics.max_rows)
             and kernel.can_use_moe_tp_decode_nvfp4(
@@ -466,27 +473,44 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 ag_pairs=statics.ag_pairs,
                 exchange_pieces=statics.exchange_pieces,
                 row_buckets=row_buckets,
+                row_gather=row_gather,
             )
-        ),
-        decode_fn=lambda x, scores, bias, n_valid, rank, *weights_and_e0: (
-            kernel.moe_tp_decode_nvfp4(
-                x,
-                scores,
-                bias,
-                n_valid,
-                rank,
-                *weights_and_e0,
-                routed_scale=statics.routed_scale,
-                topk=statics.topk,
-                n_ranks=n_ranks,
-                fast=statics.fast,
-                hbm_operands=statics.hbm_operands,
-                split_meta=statics.split_meta,
-                w2_n_chunk=statics.w2_n_chunk,
-                ag_pairs=statics.ag_pairs,
-                exchange_pieces=statics.exchange_pieces,
-            )
-        ),
+        )
+
+    def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
+        # TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER: a static choice per traced row
+        # count; the dense schedule where the gathered one does not fit VMEM.
+        row_gather = (
+            statics.row_gather
+            and x.shape[0] >= statics.row_gather_min_rows
+            and _can_use(x, scores, bias, *weights_and_e0[:-1], row_gather=True)
+        )
+        return kernel.moe_tp_decode_nvfp4(
+            x,
+            scores,
+            bias,
+            n_valid,
+            rank,
+            *weights_and_e0,
+            routed_scale=statics.routed_scale,
+            topk=statics.topk,
+            n_ranks=n_ranks,
+            fast=statics.fast,
+            hbm_operands=statics.hbm_operands,
+            split_meta=statics.split_meta,
+            w2_n_chunk=statics.w2_n_chunk,
+            ag_pairs=statics.ag_pairs,
+            exchange_pieces=statics.exchange_pieces,
+            **({"row_gather": True} if row_gather else {}),
+        )
+
+    return fp8_decode._make_op_body(
+        statics,
+        n_ranks,
+        axis,
+        row_buckets=row_buckets,
+        can_use_fn=_can_use,
+        decode_fn=_decode,
         above_fn=_above,
     )
 

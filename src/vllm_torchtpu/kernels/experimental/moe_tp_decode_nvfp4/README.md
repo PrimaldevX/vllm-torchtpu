@@ -98,6 +98,9 @@ layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `512` (when kernel flag is `1`) | Target K-block size; clamped per matrix to `min(block, K_matrix)` when the fused EP W4A8 kernel is not used. |
 | `TPU_MOE_TP_DECODE_FAST` | `1` | Uses packed-key top-k routing, vector active-expert compaction, and peeled 4-slot ring scheduling (bitwise identical to `0`). |
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
+| `TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS` | `0` | Runs the kernel only at row counts up to this (`0`: every row bucket); larger calls, including calls that would pad above it, take `_tp_chain` (grouped matmul on routed rows) plus `psum`. NVFP4 layers only. |
+| `TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER` | `0` | Row-gathered schedule: each active expert's gate_up and down matmuls run on the 8-row groups holding a row routed to it (32 rows per gathered matmul, more batches when its rows span more groups) instead of every row; same output bits for finite routed weights and scales; kernel names gain `-rg`. |
+| `TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS` | `48` | Smallest row count that runs the row-gathered schedule (at 32 rows or fewer a gathered batch is as tall as the call). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
 
 ## Flag precedence

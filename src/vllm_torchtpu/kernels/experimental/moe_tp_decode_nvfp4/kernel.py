@@ -25,6 +25,28 @@ expert weight ring with grouped whole-expert FP4 slots:
      NaNs), dynamically quantizes per row to ``FP8``, and accumulates its
      block-scaled ``w2`` down projection (``fp4 -> fp8`` widen per ``bk2``
      K-block) into ``owner_ref [M, H] f32``.
+
+Row-gathered schedule (``row_gather``, ``TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER``):
+with top-8 of 256 experts a local expert holds ~``M / 32`` routed rows, so the
+dense schedule spends most MXU and epilogue work on rows whose coefficient is
+0. After routing, the vector units list for every routing column the 8-row
+groups holding a row with a nonzero weight there (``_store_group_table``), and
+the list travels to SMEM while the shared expert runs. The ring, its DMAs and
+its expert order are unchanged; each expert of a slot then runs BOTH matmuls
+on its listed groups only, ``_rg_batch_groups(M)`` groups (32 rows, one FP8
+sublane tile) per batch: the batch's rows of ``x`` (FP8 values kept as exact
+``f32``, so 8-row groups load at any multiple of 8), of its block scales and
+of the routing table are gathered, the gate_up chain, SiLU, row scale, FP8
+rounding and down chain run on the batch, and each row is added back into
+``owner_ref``. The first batch of each expert is straight-line code (its
+gate_up issued one ring item ahead, as in the dense schedule); an expert whose
+rows span more groups runs the rest in a loop before the next expert. Every
+gathered row gets the dense schedule's ops in the same order (an MXU dot row
+depends on its own LHS row only), and each ``owner_ref`` element receives the
+same additions in the same expert order; a row left out has a zero
+coefficient and would only add ``+-0`` to an accumulator that starts at
+``+0``, so the output bits are the same for finite routed weights and scales.
+Kernel names gain ``-rg``.
 """
 
 import functools
@@ -37,6 +59,8 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import (
+    _GATHER,
+    _GROUP,
     FP8,
     FP8_MAX,
     PAIR,
@@ -46,6 +70,7 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import (
     _route,
     _route_fast,
     _shared_expert,
+    _store_group_table,
     _unused,
     exact_in_bf16,
 )
@@ -71,6 +96,19 @@ def group_size(i: int, local_experts: int) -> int:
     return min(_MAX_GROUP, local_experts, max(1, _GROUP_COLS // (2 * i)))
 
 
+def _rg_batch_groups(m: int) -> int:
+    """row_gather: 8-row groups per gathered batch (4 = 32 rows, one FP8
+    sublane tile; all of them below 32 rows)."""
+    return min(_GATHER, m // _GROUP)
+
+
+def _rg_slots(m: int) -> int:
+    """row_gather: group-table rows at m rows, the m / 8 groups rounded up to
+    whole batches (the dummy group m / 8 fills the rest)."""
+    gb = _rg_batch_groups(m)
+    return pl.cdiv(m // _GROUP, gb) * gb
+
+
 def _split_entry(n_valid_ref, rank_ref, e0_ref, *refs, **kwargs):
     return _kernel(_Meta((n_valid_ref, rank_ref, e0_ref)), *refs, **kwargs)
 
@@ -87,11 +125,18 @@ def _vmem_plan(
     info,
     spec,
     nb: int = _NUM_BUFFERS,
+    row_gather: bool = False,
 ):
-    """(need_bytes, vmem_limit_bytes), or None if limit exceeds budget."""
+    """(need_bytes, vmem_limit_bytes), or None if limit exceeds budget.
+
+    row_gather: x's routed copy holds its FP8 values as f32 and, like its
+    block scales, owner_ref and the routing table, one dummy 8-row group past
+    the m rows; plus the group table (VMEM side).
+    """
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
     f32, bf16, u32 = jnp.float32, jnp.bfloat16, jnp.uint32
+    rows = m + _GROUP if row_gather else m
     fixed = (
         2 * t((m, h), bf16)  # x in, out
         + t((m, e_pad), f32)  # scores
@@ -100,12 +145,16 @@ def _vmem_plan(
         + t((1, 2 * shared_inter), f32)
         + t((shared_inter, h), FP8)  # shared down
         + t((1, h), f32)
-        + 2 * t((m, h), FP8)  # sxq (per row), xq (per 512-col block)
-        + t((h // _Q_BLOCK, m, info.num_lanes), f32)  # xs
-        + 2 * t((m, h), f32)  # owner, shared
-        + t((m, e_pad), f32)  # wtab
+        + t((m, h), FP8)  # sxq (per row)
+        + t((rows, h), f32 if row_gather else FP8)  # xq (per 512-col block)
+        + t((h // _Q_BLOCK, rows, info.num_lanes), f32)  # xs
+        + t((rows, h), f32)  # owner
+        + t((m, h), f32)  # shared
+        + t((rows, e_pad), f32)  # wtab
         + t((4, e_pad), jnp.int32)  # hits_v
     )
+    if row_gather:
+        fixed += t((_rg_slots(m) + 1, e_pad), jnp.int32)  # group table
     slot = (
         t((h // _PACK4, group * 2 * i), u32)
         + t((group, i // _PACK4, h), u32)
@@ -130,6 +179,7 @@ def _select_vmem_plan(
     shared_inter,
     info,
     spec,
+    row_gather: bool = False,
 ) -> tuple[int, int, int] | None:
     """Return ``(nb, need_bytes, vmem_limit_bytes)`` for the deepest ring in
     ``(4, 3, 2)`` that fits within the VMEM fraction, or ``None``."""
@@ -146,6 +196,7 @@ def _select_vmem_plan(
             info,
             spec,
             nb=nb,
+            row_gather=row_gather,
         )
         if plan is not None:
             return nb, plan[0], plan[1]
@@ -166,6 +217,7 @@ def kernel_name(
     nb: int = _NUM_BUFFERS,
     pair_rows: int = 0,
     piece_rows: int = 0,
+    row_gather: bool = False,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -184,6 +236,8 @@ def kernel_name(
         name += f"-pieces_{piece_rows}"
     if fast:
         name += "-fast"
+    if row_gather:
+        name += "-rg"
     return name
 
 
@@ -206,8 +260,10 @@ def can_use_moe_tp_decode_nvfp4(
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
     row_buckets: tuple[int, ...] = ROW_BUCKETS,
+    row_gather: bool = False,
 ) -> bool:
-    """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel."""
+    """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel
+    (``row_gather``: its row-gathered schedule)."""
     info = pltpu.get_tpu_info()
     if info.num_cores != 1 or not info.is_matmul_supported(FP8, FP8):
         return False
@@ -223,6 +279,8 @@ def can_use_moe_tp_decode_nvfp4(
     experts, i, out = w2.shape
     num_experts, shared_inter = scores.shape[1], shared_w2.shape[0]
     if m not in row_buckets or scores.shape != (m, num_experts):
+        return False
+    if row_gather and m % _GROUP:
         return False
     if bias.shape != (num_experts,) or experts <= 0 or num_experts % experts:
         return False
@@ -277,6 +335,7 @@ def can_use_moe_tp_decode_nvfp4(
         shared_inter,
         info,
         spec,
+        row_gather=row_gather,
     )
     return plan is not None
 
@@ -291,6 +350,223 @@ def _quantize_blocks_f32(x, q_ref, scale_ref):
         inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
         q_ref[:, k : k + _Q_BLOCK] = (block * inv).astype(FP8)
         scale_ref[k // _Q_BLOCK] = jnp.broadcast_to(scale, (m, lanes))
+
+
+def _quantize_blocks_rows_f32(x, q_ref, scale_ref):
+    """``_quantize_blocks_f32`` for the row-gathered schedule: the same FP8
+    values, stored as (exact) f32 in ``q_ref [m + 8, h]`` so that any 8-row
+    group loads as whole f32 tiles; rows ``m ..`` (the dummy group) of
+    ``q_ref`` and of ``scale_ref [h / 512, m + 8, lanes]`` are zero."""
+    m, h = x.shape
+    lanes = scale_ref.shape[-1]
+    extra = q_ref.shape[0] - m
+    for k in range(0, h, _Q_BLOCK):
+        block = x[:, k : k + _Q_BLOCK].astype(jnp.float32)
+        scale = jnp.max(jnp.abs(block), axis=1, keepdims=True) / FP8_MAX
+        inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+        q_ref[pl.ds(0, m), k : k + _Q_BLOCK] = (
+            (block * inv).astype(FP8).astype(jnp.float32)
+        )
+        scale_ref[k // _Q_BLOCK, pl.ds(0, m), :] = jnp.broadcast_to(scale, (m, lanes))
+    q_ref[pl.ds(m, extra), :] = jnp.zeros((extra, h), jnp.float32)
+    scale_ref[:, pl.ds(m, extra), :] = jnp.zeros(
+        (scale_ref.shape[0], extra, lanes), jnp.float32
+    )
+
+
+def _row_gathered_experts(
+    xq_ref,
+    xs_ref,
+    owner_ref,
+    wtab_ref,
+    w1_ref,
+    w2_ref,
+    s1_ref,
+    s2_ref,
+    grp_s_ref,
+    *,
+    m: int,
+    h: int,
+    g: int,
+    nb: int,
+    bk2: int,
+    e0,
+    count,
+    n_main,
+    active_clamped,
+    transfers,
+    fast: bool,
+    w2_n_chunk: int,
+):
+    """The routed experts of the row-gathered schedule, into owner_ref.
+
+    The dense schedule's ring, DMAs and expert order; each lane (expert) of a
+    ring item runs gate_up and the down projection on the 8-row groups that
+    grp_s_ref lists for its routing column, _rg_batch_groups(m) groups per
+    batch. The first batch's gate_up is issued one ring item ahead (beside
+    the same lane's finish of the item before), as the dense gate_up is; an
+    expert's other batches run whole, in a loop, before the next lane, so
+    every owner_ref element receives its additions in expert order.
+    """
+    two_i = s1_ref.shape[-1] // g
+    i = two_i // 2
+    lanes = xs_ref.shape[-1]
+    rows1_u32 = _Q_BLOCK // _PACK4
+    rows2_u32 = bk2 // _PACK4
+    n_chunk = min(h, w2_n_chunk)
+    dummy = m // _GROUP  # the dummy group: zero x, scales and routing rows
+    gb = _rg_batch_groups(m)
+    rows_b = gb * _GROUP
+    slots = grp_s_ref.shape[0] - 1
+    batch_cols = lax.broadcasted_iota(jnp.int32, (rows_b, wtab_ref.shape[1]), 1)
+
+    def expert(j):
+        """(live, routing column) of compacted expert j (a tail lane j >= count
+        is not live: it runs on the dummy group with coefficient 0)."""
+        return j < count, e0 + active_clamped(j)
+
+    def batch_rows(live, col, b):
+        """The 8-row slices of batch b of routing column col."""
+        rows = []
+        for t in range(gb):
+            gid = jnp.where(live, grp_s_ref[b * gb + t, col], dummy)
+            rows.append(pl.ds(pl.multiple_of(gid * _GROUP, _GROUP), _GROUP))
+        return rows
+
+    def gather(ref, rows, cols):
+        return jnp.concatenate([ref[r, cols] for r in rows], axis=0)
+
+    def gate_up(slot, k, rows):
+        """The dense gate_up of lane k of slot, on the gathered rows."""
+        lanes_k = pl.ds(k * two_i, two_i)
+        acc = jnp.zeros((rows_b, two_i), jnp.float32)
+        for b in range(h // _Q_BLOCK):
+            wb = pltpu.bitcast(
+                w1_ref[slot, pl.ds(b * rows1_u32, rows1_u32), lanes_k], FP4
+            ).astype(FP8)
+            s1_b = s1_ref[slot, b, :, lanes_k]
+            xq_b = gather(xq_ref, rows, pl.ds(b * _Q_BLOCK, _Q_BLOCK)).astype(FP8)
+            part = jnp.matmul(xq_b, wb, preferred_element_type=jnp.float32)
+            xs_g = jnp.concatenate([xs_ref[b, r, :] for r in rows], axis=0)
+            xs_b = jnp.concatenate([xs_g] * (two_i // lanes), axis=1)
+            acc = acc + part * xs_b * s1_b
+        return acc
+
+    def finish(slot, k, rows, acc, live, col):
+        """The dense finish of lane k of slot on the gathered rows (gate_up
+        result acc), each row added into its owner_ref row."""
+        coeff = jnp.where(
+            live,
+            jnp.sum(
+                jnp.where(batch_cols == col, gather(wtab_ref, rows, slice(None)), 0.0),
+                axis=1,
+                keepdims=True,
+            ),
+            0.0,
+        )
+        act = jax.nn.silu(acc[:, :i]) * acc[:, i:]
+        mid = jnp.where(coeff != 0, act * coeff, 0.0)
+        ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
+        mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(FP8)
+        for n0 in range(0, h, n_chunk):
+            width = min(n_chunk, h - n0)
+            n1 = n0 + width
+            acc2 = jnp.zeros((rows_b, width), jnp.float32)
+            for c in range(i // bk2):
+                wb2 = pltpu.bitcast(
+                    w2_ref[
+                        slot,
+                        k,
+                        pl.ds(c * rows2_u32, rows2_u32),
+                        pl.ds(n0, width),
+                    ],
+                    FP4,
+                ).astype(FP8)
+                part2 = jnp.matmul(
+                    mq[:, c * bk2 : (c + 1) * bk2],
+                    wb2,
+                    preferred_element_type=jnp.float32,
+                )
+                acc2 = acc2 + part2 * s2_ref[slot, k, c, :, n0:n1]
+            y = acc2 * ms
+            for t, r in enumerate(rows):
+                owner_ref[r, pl.ds(n0, width)] += y[t * _GROUP : (t + 1) * _GROUP]
+
+    def first_gate_up(q, k):
+        """Lane k of ring item q: gate_up on its first batch."""
+        live, col = expert(q * g + k)
+        return gate_up(q % nb, k, batch_rows(live, col, 0))
+
+    def finish_lane(q, k, acc):
+        """Lane k of ring item q: finish its first batch (gate_up result acc),
+        then run its other batches whole."""
+        slot = q % nb
+        live, col = expert(q * g + k)
+        finish(slot, k, batch_rows(live, col, 0), acc, live, col)
+        n_batches = jnp.where(live, lax.div(grp_s_ref[slots, col] + (gb - 1), gb), 1)
+
+        def more(b, carry):
+            rows = batch_rows(live, col, b)
+            finish(slot, k, rows, gate_up(slot, k, rows), live, col)
+            return carry
+
+        lax.fori_loop(1, n_batches, more, 0)
+
+    def advance(step, accs):
+        """Item step + 1's first-batch gate_ups, each issued before the same
+        lane of item step finishes."""
+        nxt = []
+        for k in range(g):
+            nxt.append(first_gate_up(step + 1, k))
+            finish_lane(step, k, accs[k])
+        return tuple(nxt)
+
+    def first():
+        return tuple(first_gate_up(jnp.int32(0), k) for k in range(g))
+
+    def last(q, accs):
+        for k in range(g):
+            finish_lane(q, k, accs[k])
+
+    def ring_step(step, accs, refill: bool):
+        for copy in transfers(step + 1):
+            copy.wait()
+        accs = advance(step, accs)
+        if refill:
+            for copy in transfers(step + nb):
+                copy.start()
+        return accs
+
+    @(pl.when(n_main > 0) if fast else _unused)
+    def run_experts_fast():
+        for copy in transfers(jnp.int32(0)):
+            copy.wait()
+        n_refill = jnp.maximum(n_main - nb, 0)
+        accs = lax.fori_loop(0, n_refill, lambda s, a: ring_step(s, a, True), first())
+        accs = lax.fori_loop(
+            n_refill, n_main - 1, lambda s, a: ring_step(s, a, False), accs
+        )
+        last(n_main - 1, accs)
+
+    @(_unused if fast else pl.when(n_main > 0))
+    def run_experts():
+        for copy in transfers(jnp.int32(0)):
+            copy.wait()
+
+        def group_body(step, accs):
+            for copy in transfers(step + 1):
+                copy.wait()
+            accs = advance(step, accs)
+
+            @pl.when(step + nb < n_main)
+            def refill():
+                for copy in transfers(step + nb):
+                    copy.start()
+
+            return accs
+
+        accs = lax.fori_loop(0, n_main - 1, group_body, first())
+        last(n_main - 1, accs)
 
 
 def _kernel(
@@ -336,7 +612,12 @@ def _kernel(
     ar_spec: all_reduce.AllReduceSpec,
     fast: bool = False,
     w2_n_chunk: int = _W2_N_CHUNK,
+    row_gather: bool = False,
 ):
+    # row_gather: the group table (VMEM, SMEM) and its DMA semaphore come
+    # first in *ar_scr; xq_ref holds x's FP8 values as f32, and xq_ref,
+    # xs_ref, owner_ref and wtab_ref hold one dummy 8-row group past row m.
+    rg_scr, ar_scr = (ar_scr[:3], ar_scr[3:]) if row_gather else ((), ar_scr)
     all_reduce.prologue(ar_spec)
     w1_u32 = w1_hbm.bitcast(jnp.uint32)
     w2_u32 = w2_hbm.bitcast(jnp.uint32)
@@ -349,6 +630,8 @@ def _kernel(
     n_valid = meta_ref[0]
     rank = meta_ref[1]
     e0 = meta_ref[2]
+    # The routing table's m rows (row_gather appends the dummy group's).
+    wtab_main = wtab_ref.at[pl.ds(0, m)] if row_gather else wtab_ref
 
     shared_copies = (
         pltpu.make_async_copy(sw13_hbm, sw13_ref, shared_sem.at[0]),
@@ -360,7 +643,7 @@ def _kernel(
         copy.start()
 
     def store_hits():
-        hit = jnp.any(wtab_ref[...] != 0, axis=0, keepdims=True)
+        hit = jnp.any(wtab_main[...] != 0, axis=0, keepdims=True)
         hits_v_ref[0:1, :] = jnp.where(hit, 1, 0).astype(jnp.int32)
 
     def copy_hits():
@@ -369,7 +652,7 @@ def _kernel(
         hit_copy.wait()
 
     def store_active():
-        ids, n_active = _compact_vector(wtab_ref[...], e0, local_experts)
+        ids, n_active = _compact_vector(wtab_main[...], e0, local_experts)
         hits_v_ref[2:3, 0 : ids.shape[1]] = ids.astype(jnp.int32)
         hits_v_ref[3:4, :] = jnp.broadcast_to(
             n_active, (1, hits_v_ref.shape[1])
@@ -377,7 +660,7 @@ def _kernel(
 
     if fast:
         wtab, flag = _route_fast(scores_ref[...], bias_ref[...], n_valid, topk=topk)
-        wtab_ref[...] = wtab
+        wtab_main[...] = wtab
         store_active()
         hits_v_ref[1:2, :] = jnp.broadcast_to(flag, (1, hits_v_ref.shape[1])).astype(
             jnp.int32
@@ -386,14 +669,26 @@ def _kernel(
 
         @pl.when(hits_s_ref[1, 0] != 0)
         def _exact_routing():
-            wtab_ref[...] = _route(scores_ref[...], bias_ref[...], n_valid, topk=topk)
+            wtab_main[...] = _route(scores_ref[...], bias_ref[...], n_valid, topk=topk)
             store_active()
             copy_hits()
 
     else:
-        wtab_ref[...] = _route(scores_ref[...], bias_ref[...], n_valid, topk=topk)
+        wtab_main[...] = _route(scores_ref[...], bias_ref[...], n_valid, topk=topk)
         store_hits()
         copy_hits()
+
+    if row_gather:
+        # From the final routing table; on its way to SMEM while the shared
+        # expert and the x quantization run. The dummy group's routing rows
+        # are zero, so its rows get coefficient 0 like any unrouted row.
+        grp_v_ref, grp_s_ref, grp_sem = rg_scr
+        wtab_ref[pl.ds(m, _GROUP), :] = jnp.zeros(
+            (_GROUP, wtab_ref.shape[1]), jnp.float32
+        )
+        _store_group_table(wtab_main[...], grp_v_ref)
+        grp_copy = pltpu.make_async_copy(grp_v_ref, grp_s_ref, grp_sem.at[0])
+        grp_copy.start()
 
     def compact(e, cnt):
         e_pad = hits_s_ref.shape[1]
@@ -470,10 +765,48 @@ def _kernel(
     for copy in shared_copies:
         copy.wait()
 
-    owner_ref[...] = jnp.zeros((m, h), jnp.float32)
+    if row_gather:
+        owner_ref[...] = jnp.zeros(owner_ref.shape, jnp.float32)
+    else:
+        owner_ref[...] = jnp.zeros((m, h), jnp.float32)
     sxq, sxs = quantize_block(x_ref[...], axis=1, target_dtype=FP8)
     sxq_ref[...] = sxq
     _shared_expert(sxq_ref, sxs, sw13_ref, ss13_ref, sw2_ref, ss2_ref, shared_ref)
+    if row_gather:
+        _quantize_blocks_rows_f32(x_ref[...], xq_ref, xs_ref)
+        grp_copy.wait()
+        _row_gathered_experts(
+            xq_ref,
+            xs_ref,
+            owner_ref,
+            wtab_ref,
+            w1_ref,
+            w2_ref,
+            s1_ref,
+            s2_ref,
+            grp_s_ref,
+            m=m,
+            h=h,
+            g=g,
+            nb=nb,
+            bk2=bk2,
+            e0=e0,
+            count=count,
+            n_main=n_main,
+            active_clamped=active_clamped,
+            transfers=transfers,
+            fast=fast,
+            w2_n_chunk=w2_n_chunk,
+        )
+        all_reduce.epilogue(
+            ar_spec,
+            rank,
+            n_valid,
+            _combine(owner_ref[pl.ds(0, m), :], shared_ref[...], routed_scale),
+            out_ref,
+            ar_scr,
+        )
+        return
     _quantize_blocks_f32(x_ref[...], xq_ref, xs_ref)
 
     expert_columns = lax.broadcasted_iota(jnp.int32, wtab_ref.shape, 1)
@@ -608,6 +941,7 @@ def _kernel(
         "w2_n_chunk",
         "ag_pairs",
         "exchange_pieces",
+        "row_gather",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -635,8 +969,14 @@ def moe_tp_decode_nvfp4(
     w2_n_chunk: int = _W2_N_CHUNK,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
+    row_gather: bool = False,
 ):
-    """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh."""
+    """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
+
+    row_gather: the row-gathered schedule (module docstring;
+    TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER), the same output bits for finite
+    routed weights and scales.
+    """
     if not exact_in_bf16(routed_scale):
         raise ValueError(f"routed_scale {routed_scale!r} is not exact in bf16")
     m, h = x.shape
@@ -652,6 +992,8 @@ def moe_tp_decode_nvfp4(
             f"w2_n_chunk {w2_n_chunk} must be positive and a multiple of "
             f"{info.num_lanes}"
         )
+    if row_gather and m % _GROUP:
+        raise ValueError(f"row_gather needs a multiple of {_GROUP} rows, got {m}")
     ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
     g = group_size(i, experts)
     plan = _select_vmem_plan(
@@ -665,6 +1007,7 @@ def moe_tp_decode_nvfp4(
         shared_inter,
         info,
         ar_spec,
+        row_gather=row_gather,
     )
     if plan is None:
         raise ValueError(
@@ -673,6 +1016,18 @@ def moe_tp_decode_nvfp4(
     nb, _, limit = plan
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
     padded_active = max(1, pl.cdiv(experts, g) * g)
+    # row_gather: x's routed copy as f32, and one dummy 8-row group past row
+    # m in it, its block scales, owner_ref and the routing table.
+    rows = m + _GROUP if row_gather else m
+    rg_scratch = (
+        [
+            pltpu.VMEM((_rg_slots(m) + 1, e_pad), jnp.int32),
+            pltpu.SMEM((_rg_slots(m) + 1, e_pad), jnp.int32),
+            pltpu.SemaphoreType.DMA((1,)),
+        ]
+        if row_gather
+        else []
+    )
     scores = scores.astype(jnp.float32)
     bias = bias.astype(jnp.float32)
     if e_pad != num_experts:
@@ -731,6 +1086,7 @@ def moe_tp_decode_nvfp4(
             ar_spec=ar_spec,
             fast=fast,
             w2_n_chunk=w2_n_chunk,
+            row_gather=row_gather,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -747,17 +1103,18 @@ def moe_tp_decode_nvfp4(
                 pltpu.VMEM((shared_inter, h), FP8),
                 pltpu.VMEM((1, h), jnp.float32),
                 pltpu.VMEM((m, h), FP8),
-                pltpu.VMEM((m, h), FP8),
-                pltpu.VMEM((h // _Q_BLOCK, m, info.num_lanes), jnp.float32),
+                pltpu.VMEM((rows, h), jnp.float32 if row_gather else FP8),
+                pltpu.VMEM((h // _Q_BLOCK, rows, info.num_lanes), jnp.float32),
+                pltpu.VMEM((rows, h), jnp.float32),
                 pltpu.VMEM((m, h), jnp.float32),
-                pltpu.VMEM((m, h), jnp.float32),
-                pltpu.VMEM((m, e_pad), jnp.float32),
+                pltpu.VMEM((rows, e_pad), jnp.float32),
                 pltpu.VMEM((4 if fast else 1, e_pad), jnp.int32),
                 pltpu.SMEM((4 if fast else 1, e_pad), jnp.int32),
                 pltpu.SMEM((padded_active,), jnp.int32),
                 pltpu.SemaphoreType.DMA((nb, 4 * g)),
                 pltpu.SemaphoreType.DMA((4,)),
                 pltpu.SemaphoreType.DMA((1,)),
+                *rg_scratch,
                 *all_reduce.scratch_shapes(ar_spec),
             ],
         ),
@@ -778,6 +1135,7 @@ def moe_tp_decode_nvfp4(
             nb=nb,
             pair_rows=ar_spec.pair_rows,
             piece_rows=ar_spec.piece_rows,
+            row_gather=row_gather,
         ),
     )(
         *metas,

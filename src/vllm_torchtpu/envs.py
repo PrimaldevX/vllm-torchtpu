@@ -404,6 +404,8 @@ if TYPE_CHECKING:
     VLLM_TPU_DECODE_SKIP_PROMPT_COPY: bool = False
     TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64: bool = False
     TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS: int = 0
+    TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS: int = 48
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
@@ -2974,6 +2976,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bucket. NVFP4 layers only (TPU_MOE_TP_DECODE_MAX_ROWS caps both kernels).
     "TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS", 0
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: moe_tp_decode_nvfp4's row-gathered
+    # schedule at row counts >= TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS:
+    # each active expert's gate_up and down matmuls run on the 8-row groups
+    # holding a row routed to it (4 groups = 32 rows per gathered matmul; more
+    # batches when its rows span more groups) instead of on every row. Each
+    # gathered row gets the same block scales, FP8 rounding, K-dots and f32
+    # epilogue, and each owner element the same additions in the same order,
+    # so the output bits are the same (finite routed weights and scales).
+    # Kernel names gain -rg. Default off.
+    "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER", default=False
+    ),
+    # With TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER: the smallest row count that
+    # runs the row-gathered schedule (at 32 rows or fewer one gathered batch
+    # is as tall as the call). Default 48.
+    "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS", 48
     ),
     # With TPU_FUSED_OPROJ_AR: lift the 96-row hard cap on fp8_oproj_all_reduce /
     # fp8_uv_oproj_all_reduce to 128 rows when TPU_FUSED_OPROJ_AR_MAX_ROWS > 96.

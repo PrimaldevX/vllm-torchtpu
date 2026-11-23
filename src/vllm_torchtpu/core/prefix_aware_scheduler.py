@@ -108,6 +108,7 @@ Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
     VLLM_TPU_FOLLOW_SHARED_PREFIX=1 (optional)
     TPU_PREFIX_AWARE_SHORT_PROMPTS=first or first-short-step (optional)
+    TPU_PREFIX_AWARE_SHORT_TOKENS=2048 (optional, with short prompts)
     TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX=1 (optional)
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK=1 (optional, with short prompts)
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING=1 (optional)
@@ -227,9 +228,12 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._follow_stats_logged_at: float | None = None
 
         short_prompts = ShortPrompts(envs.TPU_PREFIX_AWARE_SHORT_PROMPTS)
-        self.short_prompt_tokens = (
-            None if short_prompts == ShortPrompts.OFF else self._short_prompt_limit()
-        )
+        if short_prompts == ShortPrompts.OFF:
+            self.short_prompt_tokens = None
+        elif envs.TPU_PREFIX_AWARE_SHORT_TOKENS > 0:
+            self.short_prompt_tokens = envs.TPU_PREFIX_AWARE_SHORT_TOKENS
+        else:
+            self.short_prompt_tokens = self._short_prompt_limit()
         self._uncached_admitted: dict[str, int] = {}
         self._long_admitted: dict[str, int] = {}
         self.hold_shared_prefix = envs.TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX

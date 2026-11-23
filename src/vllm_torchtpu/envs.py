@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     TPU_DEFER_STEP: bool = False
     VLLM_TPU_FOLLOW_SHARED_PREFIX: bool = False
     TPU_PREFIX_AWARE_SHORT_PROMPTS: str = "off"
+    TPU_PREFIX_AWARE_SHORT_TOKENS: int = 0
     TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX: bool = False
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
@@ -1765,6 +1766,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # chunk, where the oldest long prefill gets fewer tokens too.
     "TPU_PREFIX_AWARE_SHORT_PROMPTS": env_with_choices(
         "TPU_PREFIX_AWARE_SHORT_PROMPTS", "off", ["off", "first", "first-short-step"]
+    ),
+    # PrefixAwareScheduler with short prompts first: explicit uncached-token
+    # threshold up to which a prompt counts as short; <= 0 keeps the default
+    # step // chunk * step limit (core/prefix_aware_scheduler.py).
+    "TPU_PREFIX_AWARE_SHORT_TOKENS": lambda: int(
+        os.getenv("TPU_PREFIX_AWARE_SHORT_TOKENS", "0")
     ),
     # PrefixAwareScheduler: a waiting prompt whose first uncached block a
     # running prefill is still computing waits until that block is cached

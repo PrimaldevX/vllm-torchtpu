@@ -255,6 +255,7 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("TPU_MOE_TP_DECODE_RG_VMEM_HEADROOM", 1.25),
         ("TPU_SMALL_ALL_REDUCE_DP_TP", False),
         ("TPU_MOE_TP_DECODE_NVFP4_DP", False),
+        ("TPU_PREFIX_AWARE_SHORT_TOKENS", 0),
     ],
 )
 def test_migrated_knob_defaults(monkeypatch, name, expected):

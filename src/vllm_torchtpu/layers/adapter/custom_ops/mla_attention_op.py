@@ -73,11 +73,11 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
-from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.absorb_q import (
     HEAD_TAIL_LANES,
     absorb_q,
 )
+from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
 from vllm_torchtpu.layers.adapter import small_all_reduce_op
@@ -145,6 +145,8 @@ def _standalone_fused_qb_absorb_jax(
     )
     from vllm_torchtpu.kernels.quantized_matmul.util import (
         quantize_tensor as jax_quantize_tensor,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
         xla_prequantized_matmul,
     )
 
@@ -3609,7 +3611,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             and q_c.device.type == "tpu"
                             and q_c.dtype == torch.bfloat16
                             and q_c.dim() == 2
-                            and q_c.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+                            and q_c.shape[0]
+                            > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
                             and is_xla_fp8_projection(self.q_b_proj)
                             and getattr(self.q_b_proj, PREQUANT_ATTR, None) is None
                         )

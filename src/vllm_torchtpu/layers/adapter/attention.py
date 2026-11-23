@@ -2477,7 +2477,14 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         sparse_mla_jax_op, sharers = get_shared_jax_op(
             "sparse_mla_attention",
-            (id(mesh), sm_scale, k_scale, num_heads, kv_lora_rank, tq_tables is not None),
+            (
+                id(mesh),
+                sm_scale,
+                k_scale,
+                num_heads,
+                kv_lora_rank,
+                tq_tables is not None,
+            ),
             build_op,
         )
         # Dense MLA layers build this op too but never trace it, and record no

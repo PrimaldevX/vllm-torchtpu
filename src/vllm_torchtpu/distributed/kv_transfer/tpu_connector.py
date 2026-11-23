@@ -3241,11 +3241,17 @@ class TPURaidenConnectorWorker:
             return f"tp{tp_size}_prefill"
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
         if _raiden_glm_dcp_identity():
-            if not (dcp_size > 1 and tp_size % dcp_size == 0 and dp_size == 1):
+            # Each DP replica is an identity destination of its own: its TP
+            # workers load the producer ranks with the same index, from its own
+            # Raiden store, as work units told apart by data_replica_idx.
+            dp_ok = dp_size == 1 or bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY_DP)
+            if not (dcp_size > 1 and tp_size % dcp_size == 0 and dp_ok):
                 raise ValueError(
                     "TPU_RAIDEN_GLM_DCP_IDENTITY needs a decode with "
                     "decode_context_parallel_size > 1 dividing "
-                    "tensor_parallel_size and data_parallel_size == 1, "
+                    "tensor_parallel_size and data_parallel_size == 1 (or "
+                    "TPU_RAIDEN_GLM_DCP_IDENTITY_DP=1 for one identity "
+                    "destination per DP replica), "
                     f"got tensor_parallel_size={tp_size}, "
                     f"decode_context_parallel_size={dcp_size}, "
                     f"data_parallel_size={dp_size}"
@@ -3253,6 +3259,8 @@ class TPURaidenConnectorWorker:
             # Rank k loads producer rank k's pages, so both legs must place
             # rank k on the same token shard; _check_identity_dcp_rank pins it.
             self._check_identity_dcp_rank(dcp_size)
+            if dp_size > 1:
+                return f"dp{dp_size}tp{tp_size}dcp{dcp_size}_decode"
             return f"tp{tp_size}dcp{dcp_size}_decode"
         if tp_size > 1 and dcp_size == tp_size and dp_size == 1:
             # Every TP worker holds one DCP shard of the token positions, so

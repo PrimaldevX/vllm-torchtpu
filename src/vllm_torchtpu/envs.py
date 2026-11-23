@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_KIMIK3_ADMISSION: bool = False
     TPU_RAIDEN_GLM_ADMISSION: bool = False
     TPU_RAIDEN_GLM_DCP_IDENTITY: bool = False
+    TPU_RAIDEN_GLM_DCP_IDENTITY_DP: bool = False
     TPU_RAIDEN_DSV4_ADMISSION: bool = False
     TPU_KV_RESHARD_TRANSPORT: str = "zmq"
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
@@ -1389,6 +1390,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole pages need no packed-row geometry, so the indexer K cache may keep
     # its SEQ_ALONG_LANE layout under Raiden GLM admission.
     "TPU_RAIDEN_GLM_DCP_IDENTITY": env_bool("TPU_RAIDEN_GLM_DCP_IDENTITY"),
+    # With TPU_RAIDEN_GLM_DCP_IDENTITY on the decode: also admit a decode with
+    # data_parallel_size > 1, each DP replica being one identity destination
+    # (its own TP = DCP group, Raiden store and work units, distinguished by
+    # data_replica_idx = dp_rank). The producer stays DP1.
+    "TPU_RAIDEN_GLM_DCP_IDENTITY_DP": env_bool("TPU_RAIDEN_GLM_DCP_IDENTITY_DP"),
     # DeepSeek-V4 admits several attention KV cache groups at once: CSA,
     # indexer, HCA, SWA and the compressor states. Every other model here has
     # exactly one.

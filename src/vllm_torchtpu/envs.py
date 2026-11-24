@@ -425,6 +425,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 64
     TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
+    TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
@@ -3155,6 +3156,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fp8_uv_oproj_all_reduce to 256 rows when TPU_FUSED_OPROJ_AR_MAX_ROWS > 96.
     "TPU_FUSED_OPROJ_AR_ABOVE_96": env_bool(
         "TPU_FUSED_OPROJ_AR_ABOVE_96", default=False
+    ),
+    # With TPU_FUSED_OPROJ_AR and TPU_SMALL_ALL_REDUCE_CHIP_PAIRS: run the
+    # chip-paired two-stage reduce-scatter and all-gather inside
+    # fp8_oproj_all_reduce / fp8_uv_oproj_all_reduce from _PAIR_ROWS rows up.
+    "TPU_FUSED_OPROJ_AR_CHIP_PAIRS": env_bool(
+        "TPU_FUSED_OPROJ_AR_CHIP_PAIRS", default=False
     ),
     # Override the 64-token cutoff up to which TPU_DCP_MLA_MIXED_BODY_SMALL
     # applies on live-group DCP sparse MLA buckets (0 keeps 64).

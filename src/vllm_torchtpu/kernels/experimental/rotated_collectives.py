@@ -386,6 +386,14 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
 
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
+        if r * W <= 128 * 2048 and W <= 2048:
+            step_r = 32 if r >= 32 and r % 32 == 0 else RC
+            for a in range(0, r, step_r):
+                rs = pl.ds(a, step_r)
+                dst[rs, :] = (
+                    dst[rs, :].astype(jnp.float32) + src[rs, :].astype(jnp.float32)
+                ).astype(jnp.bfloat16)
+            return
 
         def rows(a, carry):
             rs = pl.ds(pl.multiple_of(a * RC, RC), RC)

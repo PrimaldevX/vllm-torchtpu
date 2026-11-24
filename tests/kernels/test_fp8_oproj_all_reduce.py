@@ -185,9 +185,40 @@ def test_tp8_oproj_and_scaled_uv_are_bit_for_bit_and_race_free(on_16_devices, m)
     assert on_16_devices["tpu7x_export_ok"]
 
 
+def _all_reduce_pairs(partials):
+    """Two-stage chip-paired sum: each chip's two ranks sum in f32 and round to
+    bf16, then the chip sums are summed in f32 in chip order and rounded once."""
+    n = len(partials)
+    chips = n // 2
+    chip_sums = [
+        (partials[2 * c].astype(np.float32) + partials[2 * c + 1].astype(np.float32)).astype(
+            jnp.bfloat16
+        )
+        for c in range(chips)
+    ]
+    acc = np.zeros(chip_sums[0].shape, np.float32)
+    for cs in chip_sums:
+        acc = acc + cs.astype(np.float32)
+    return acc.astype(jnp.bfloat16)
+
+
 def test_tpu7x_export_tp16_up_to_m256(on_16_devices):
     """TPU7x export verification for TP16 o_proj (1024, 6144) through m=256."""
     assert on_16_devices["tpu7x_export_tp16_m256_ok"]
+    assert on_16_devices["tpu7x_export_pairs_ok"]
+
+
+@pytest.mark.parametrize("m", (32, 64, 96))
+def test_chip_pairs_mode_is_bit_for_bit_and_race_free(on_16_devices, m):
+    """Chip-paired two-stage exchange on 16 and 8 ranks (plain, waves, and UV)
+    matches the two-stage chip-pair oracle bit-for-bit with zero races."""
+    for key in (
+        f"tp16_pairs_w_{m}",
+        f"tp16_pairs_nowave_{m}",
+        f"tp8_pairs_uv_{m}",
+    ):
+        got = on_16_devices[key]
+        assert got["equal"] and not got["races"], (key, got)
 
 
 def _worker():
@@ -334,6 +365,65 @@ def _worker():
             equal=same(fused2, plain2), races=races_s2
         )
 
+    # Chip-paired two-stage mode (`pair_rows`) on 16 and 8 ranks (with non-exact
+    # float activations so chip-pair rounding order is exercised!).
+    def kernel16_pairs_w(r, x, w, s):
+        return k.fp8_matmul_all_reduce(
+            x, w, s, r, num_cores=N, axis=AXIS, waves=True, pair_rows=32, max_m=k.LIMIT_M
+        )
+
+    def kernel16_pairs_nowave(r, x, w, s):
+        return k.fp8_matmul_all_reduce(
+            x, w, s, r, num_cores=N, axis=AXIS, waves=False, pair_rows=32, max_m=k.LIMIT_M
+        )
+
+    def uv_pairs8(r, x_lat, w_uv_r, w_uv_sr, w, s):
+        return k.fp8_uv_matmul_all_reduce(
+            x_lat,
+            w_uv_r,
+            w,
+            s,
+            r,
+            num_cores=n8,
+            axis=AXIS,
+            out_dtype=jnp.bfloat16,
+            w_uv_scale=w_uv_sr,
+            waves=True,
+            pair_rows=32,
+            max_m=k.LIMIT_M,
+        )
+
+    for m in (32, 64, 96):
+        xp = rng.standard_normal((N, m, K)).astype(jnp.bfloat16)
+        want_p16 = _all_reduce_pairs([_partial(xp[r], w_q[r], w_s[r]) for r in range(N)])
+        out_pw, races_pw = run_on(mesh16, N, kernel16_pairs_w, xp, w_q, w_s)
+        result[f"tp16_pairs_w_{m}"] = dict(
+            equal=all(same(o, want_p16) for o in out_pw), races=races_pw
+        )
+        out_pn, races_pn = run_on(mesh16, N, kernel16_pairs_nowave, xp, w_q, w_s)
+        result[f"tp16_pairs_nowave_{m}"] = dict(
+            equal=all(same(o, want_p16) for o in out_pn), races=races_pn
+        )
+
+        x_lat_p8 = rng.standard_normal((n8, m, heads8 * LATENT)).astype(jnp.bfloat16)
+        v_p8 = (
+            np.einsum(
+                "nmhc,nhcv->nmhv",
+                np.asarray(x_lat_p8, np.float32).reshape(n8, m, heads8, LATENT),
+                np.asarray(w_uv_fp8, np.float32),
+            )
+            * np.asarray(w_uv_s_3d, np.float32).transpose(0, 2, 1, 3)
+        ).reshape(n8, m, k8).astype(jnp.bfloat16)
+        want_p8 = _all_reduce_pairs(
+            [_partial(v_p8[r], w_q8[r], w_s8[r]) for r in range(n8)]
+        )
+        out_p8, races_p8 = run_on(
+            mesh8, n8, uv_pairs8, x_lat_p8, w_uv_fp8, w_uv_s_3d, w_q8, w_s8
+        )
+        result[f"tp8_pairs_uv_{m}"] = dict(
+            equal=all(same(o, want_p8) for o in out_p8), races=races_p8
+        )
+
     # Dense down_proj (1536, 6144) on 8 ranks.
     k_down = 1536
     w_qd = rng.integers(-2, 3, (n8, k_down, N_OUT)).astype(F8)
@@ -422,6 +512,41 @@ def _worker():
         if m_exp == 224:
             m224_seen = True
     result["tpu7x_export_tp16_m256_ok"] = m224_seen
+
+    pairs_seen = True
+    for m_exp in (192, 224):
+        fn_tp16_pairs = jax.jit(
+            jax.shard_map(
+                lambda x, w, s, r, _m=m_exp: k.fp8_matmul_all_reduce(
+                    x,
+                    w,
+                    s,
+                    r,
+                    num_cores=N,
+                    axis=AXIS,
+                    waves=True,
+                    pair_rows=64,
+                    max_m=256,
+                    limit_m=k.EXTENDED_LIMIT_M,
+                ),
+                mesh=mesh16,
+                in_specs=(P(AXIS),) * 4,
+                out_specs=P(AXIS),
+                check_vma=False,
+            )
+        )
+        exported_pairs = jax.export.export(fn_tp16_pairs, platforms=["tpu"])(
+            S((N * m_exp, K), jnp.bfloat16, sharding=sh16),
+            S((N * K, N_OUT), F8, sharding=sh16),
+            S((N * N_OUT,), jnp.float32, sharding=sh16),
+            S((N,), jnp.int32, sharding=sh16),
+        )
+        mlir_p = exported_pairs.mlir_module()
+        pairs_seen = pairs_seen and (
+            "@tpu_custom_call" in mlir_p
+            and f"fp8_oproj_all_reduce_pairs_w_m{m_exp}_k1024_n6144" in mlir_p
+        )
+    result["tpu7x_export_pairs_ok"] = pairs_seen
     print("RESULT " + json.dumps(result), flush=True)
 
 

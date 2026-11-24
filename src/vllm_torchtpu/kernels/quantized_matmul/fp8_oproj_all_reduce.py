@@ -102,6 +102,7 @@ def _kernel(
     waves,
     uv_heads,
     uv_scaled=False,
+    use_pairs=False,
     lane_axis=None,
     has_lane=False,
 ):
@@ -114,19 +115,17 @@ def _kernel(
     wuvs_vmem = None
     if uv_heads and uv_scaled:
         (x_ref, wuv_hbm, wuvs_vmem, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf,
-         wsem, ws_vmem, ws_sem, recv, red, rs_send, rs_recv, ag_send, ag_recv,
-         loc, wuv_vmem, wuv_sem, xv_ref) = refs  # fmt: skip
+         wsem, ws_vmem, ws_sem, *ex_refs, wuv_vmem, wuv_sem, xv_ref) = refs  # fmt: skip
         wuv_copy = pltpu.make_async_copy(wuv_hbm, wuv_vmem, wuv_sem)
         wuv_copy.start()
     elif uv_heads:
         (x_ref, wuv_hbm, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf, wsem, ws_vmem,
-         ws_sem, recv, red, rs_send, rs_recv, ag_send, ag_recv, loc, wuv_vmem,
-         wuv_sem, xv_ref) = refs  # fmt: skip
+         ws_sem, *ex_refs, wuv_vmem, wuv_sem, xv_ref) = refs  # fmt: skip
         wuv_copy = pltpu.make_async_copy(wuv_hbm, wuv_vmem, wuv_sem)
         wuv_copy.start()
     else:
         (x_ref, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf, wsem, ws_vmem, ws_sem,
-         recv, red, rs_send, rs_recv, ag_send, ag_recv, loc) = refs  # fmt: skip
+         *ex_refs) = refs  # fmt: skip
     s = idx_ref[0]
     me = rank_ref[0]
     own = o_ref.shape[1] // n
@@ -192,6 +191,116 @@ def _kernel(
 
     def chunk(j):
         return o_ref.at[:, pl.ds(j * own, own)]
+
+    if use_pairs:
+        (mates, chip_sums, send0, recv0, slices, gathered, red, rs_send,
+         rs_recv, ag_send, ag_recv, loc) = ex_refs  # fmt: skip
+        chips = n // 2
+        parity = jax.lax.rem(me, 2)
+        chip = jax.lax.div(me, 2)
+        mate = jax.lax.bitwise_xor(me, 1)
+        mine = parity * chips + chip
+
+        def push_mate_chunk(o):
+            @pl.when(parity != jnp.int32(o // chips))
+            def _():
+                pltpu.make_async_remote_copy(
+                    src_ref=chunk(o),
+                    dst_ref=mates.at[o % chips],
+                    send_sem=send0,
+                    recv_sem=recv0,
+                    device_id=peer_id(mate),
+                    device_id_type=MESH,
+                ).start()
+
+        wave_of = owner_waves(n, o_ref.shape[1], t) if waves else None
+        for j in range(n_tiles):
+            copy(j).wait()
+            y = jax.lax.dot_general(
+                xq_ref[...], wbuf[j % nbuf], dn, preferred_element_type=jnp.float32
+            )
+            if j == 0:
+                ws_copy.wait()
+            cols = slice(j * t, (j + 1) * t)
+            o_ref[:, cols] = (y * xs_ref[...] * ws_vmem[:, cols]).astype(o_ref.dtype)
+            if j + nbuf < n_tiles:
+                copy(j + nbuf).start()
+            if wave_of is not None:
+                if j == 0:
+                    pl.semaphore_wait(bsem, n)
+                for o in wave_of[j]:
+                    push_mate_chunk(o)
+        if wave_of is None:
+            pl.semaphore_wait(bsem, n)
+            for o in range(n):
+                push_mate_chunk(o)
+
+        pltpu.make_async_copy(mates, mates, recv0).wait()
+        for p in range(2):
+
+            @pl.when(parity == p)
+            def _(p=p):
+                for i in range(chips):
+                    chip_sums[i] = (
+                        o_ref[:, pl.ds((p * chips + i) * own, own)].astype(jnp.float32)
+                        + mates[i].astype(jnp.float32)
+                    ).astype(chip_sums.dtype)
+
+        for step in range(1, chips):
+            to = jax.lax.rem(chip + step, chips)
+            pltpu.make_async_remote_copy(
+                src_ref=chip_sums.at[to],
+                dst_ref=slices.at[chip],
+                send_sem=rs_send,
+                recv_sem=rs_recv,
+                device_id=peer_id(2 * to + parity),
+                device_id_type=MESH,
+            ).start()
+        own_rs = pltpu.make_async_copy(chip_sums.at[chip], slices.at[chip], loc.at[0])
+        own_rs.start()
+        own_rs.wait()
+        rs_slots = slices.at[pl.ds(0, chips - 1)]
+        pltpu.make_async_copy(rs_slots, rs_slots, rs_recv).wait()
+        acc = slices[0].astype(jnp.float32)
+        for c_idx in range(1, chips):
+            acc = acc + slices[c_idx].astype(jnp.float32)
+        red[...] = acc.astype(red.dtype)
+
+        def send_chunk(src, c_id, to):
+            pltpu.make_async_remote_copy(
+                src_ref=src,
+                dst_ref=gathered.at[c_id],
+                send_sem=ag_send,
+                recv_sem=ag_recv.at[c_id],
+                device_id=peer_id(to),
+                device_id_type=MESH,
+            ).start()
+
+        def land_chunk(c_id):
+            view = gathered.at[c_id]
+            pltpu.make_async_copy(view, view, ag_recv.at[c_id]).wait()
+
+        own_ag = pltpu.make_async_copy(red, gathered.at[mine], loc.at[1])
+        own_ag.start()
+        for step in range(1, chips):
+            send_chunk(red, mine, 2 * jax.lax.rem(chip + step, chips) + parity)
+        send_chunk(red, mine, mate)
+        own_ag.wait()
+        for step in range(1, chips):
+            c_id = parity * chips + jax.lax.rem(chip + chips - step, chips)
+            land_chunk(c_id)
+            send_chunk(gathered.at[c_id], c_id, mate)
+        for i in range(chips):
+            land_chunk((1 - parity) * chips + i)
+        for j in range(n):
+            o_ref[:, pl.ds(j * own, own)] = gathered[j]
+        pltpu.make_async_copy(mates, mates, send0).wait()
+        pltpu.make_async_copy(rs_slots, rs_slots, rs_send).wait()
+        ag_slots = gathered.at[pl.ds(0, n - 1)]
+        pltpu.make_async_copy(ag_slots, ag_slots, ag_send).wait()
+        return
+
+    recv, red, rs_send, rs_recv, ag_send, ag_recv, loc = ex_refs
 
     def push_owner(j):
         @pl.when(jnp.int32(j) != me)
@@ -275,6 +384,7 @@ def _build(
     uv=None,
     lane_axis=None,
     has_lane=False,
+    use_pairs=False,
 ):
     """`uv` = (heads, latent width, latent dtype, W_UV dtype, scaled): the kernel
     takes the latent [m, heads * latent width] and W_UV [heads, latent width,
@@ -291,14 +401,33 @@ def _build(
         pltpu.SemaphoreType.DMA((nbuf,)),
         pltpu.VMEM((1, n_out), jnp.float32),  # weight scale
         pltpu.SemaphoreType.DMA,
-        pltpu.VMEM((num_cores, m, own), x_dtype),  # receive slots, by sender rank
-        pltpu.VMEM((m, own), x_dtype),  # my summed chunk
-        pltpu.SemaphoreType.DMA,  # reduce-scatter send
-        pltpu.SemaphoreType.DMA,  # reduce-scatter receive
-        pltpu.SemaphoreType.DMA,  # all-gather send
-        pltpu.SemaphoreType.DMA,  # all-gather receive
-        pltpu.SemaphoreType.DMA((2,)),  # local copies
     ]
+    if use_pairs:
+        chips = num_cores // 2
+        scratch += [
+            pltpu.VMEM((chips, m, own), x_dtype),  # mate's chunks
+            pltpu.VMEM((chips, m, own), x_dtype),  # chip pair sums
+            pltpu.SemaphoreType.DMA,  # mate send
+            pltpu.SemaphoreType.DMA,  # mate receive
+            pltpu.VMEM((chips, m, own), x_dtype),  # chip-sum RS slices
+            pltpu.VMEM((num_cores, m, own), x_dtype),  # gathered chunks
+            pltpu.VMEM((m, own), x_dtype),  # my summed chunk
+            pltpu.SemaphoreType.DMA,  # reduce-scatter send
+            pltpu.SemaphoreType.DMA,  # reduce-scatter receive
+            pltpu.SemaphoreType.DMA,  # all-gather send
+            pltpu.SemaphoreType.DMA((num_cores,)),  # all-gather receive per chunk
+            pltpu.SemaphoreType.DMA((2,)),  # local copies
+        ]
+    else:
+        scratch += [
+            pltpu.VMEM((num_cores, m, own), x_dtype),  # receive slots, by sender rank
+            pltpu.VMEM((m, own), x_dtype),  # my summed chunk
+            pltpu.SemaphoreType.DMA,  # reduce-scatter send
+            pltpu.SemaphoreType.DMA,  # reduce-scatter receive
+            pltpu.SemaphoreType.DMA,  # all-gather send
+            pltpu.SemaphoreType.DMA,  # all-gather receive
+            pltpu.SemaphoreType.DMA((2,)),  # local copies
+        ]
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     in_specs = [vmem, hbm, hbm]
@@ -326,6 +455,7 @@ def _build(
         waves=waves,
         uv_heads=heads,
         uv_scaled=uv_scaled,
+        use_pairs=use_pairs,
         lane_axis=lane_axis,
         has_lane=has_lane,
     )
@@ -336,13 +466,14 @@ def _build(
         scratch_shapes=scratch,
     )
     uv_tag = ("uvs_" if uv_scaled else "uv_") if uv else ""
+    pairs_tag = "_pairs" if use_pairs else ""
     return pl.pallas_call(
         kern,
         out_shape=jax.ShapeDtypeStruct((m, n_out), x_dtype),
         grid_spec=grid_spec,
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         name=(
-            f"fp8_{uv_tag}oproj_all_reduce{'_w' if waves else ''}_m{m}_k{k}_n{n_out}"
+            f"fp8_{uv_tag}oproj_all_reduce{pairs_tag}{'_w' if waves else ''}_m{m}_k{k}_n{n_out}"
         ),
     )
 
@@ -383,6 +514,7 @@ def fp8_matmul_all_reduce_stacked(
     lane_axis=None,
     lane=None,
     waves=False,
+    pair_rows=0,
     max_m=MAX_M,
     limit_m=LIMIT_M,
 ):
@@ -401,6 +533,7 @@ def fp8_matmul_all_reduce_stacked(
             f"[{m}, {k}] x [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )
     has_lane = lane_axis is not None and lane is not None
+    use_pairs = 0 < pair_rows <= m and num_cores >= 4 and num_cores % 2 == 0
     call = _build(
         m,
         k,
@@ -414,6 +547,7 @@ def fp8_matmul_all_reduce_stacked(
         None,
         lane_axis,
         has_lane,
+        use_pairs,
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     if has_lane:
@@ -442,6 +576,7 @@ def fp8_matmul_all_reduce(
     lane_axis=None,
     lane=None,
     waves=False,
+    pair_rows=0,
     max_m=MAX_M,
     limit_m=LIMIT_M,
 ):
@@ -457,6 +592,7 @@ def fp8_matmul_all_reduce(
         lane_axis=lane_axis,
         lane=lane,
         waves=waves,
+        pair_rows=pair_rows,
         max_m=max_m,
         limit_m=limit_m,
     )
@@ -533,7 +669,7 @@ def _call_uv_scaled_lane_constrained(
 
 def fp8_uv_matmul_all_reduce(
     x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype,
-    lane_axis=None, lane=None, w_uv_scale=None, waves=False,
+    lane_axis=None, lane=None, w_uv_scale=None, waves=False, pair_rows=0,
     max_m=MAX_M, limit_m=LIMIT_M,
 ):  # fmt: skip
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
@@ -561,6 +697,7 @@ def fp8_uv_matmul_all_reduce(
         )
     scaled = w_uv_scale is not None
     has_lane = lane_axis is not None and lane is not None
+    use_pairs = 0 < pair_rows <= m and num_cores >= 4 and num_cores % 2 == 0
     uv = (heads, latent, jnp.dtype(x_lat.dtype).name, w_uv.dtype, scaled)
     call = _build(
         m,
@@ -575,6 +712,7 @@ def fp8_uv_matmul_all_reduce(
         uv,
         lane_axis,
         has_lane,
+        use_pairs,
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     if scaled:

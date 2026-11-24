@@ -89,15 +89,23 @@ class _OpStatics(fp8_decode._OpStatics):
     # Same output bits.
     row_gather: bool = False
     row_gather_min_rows: int = 48
+    # TPU_MOE_TP_DECODE_NVFP4_COMPACT(_MIN_ROWS): the kernel's compact schedule
+    # at row counts from compact_min_rows where it is admitted (one expert per
+    # ring slot, VMEM); takes precedence over row_gather. Same output bits.
+    compact: bool = False
+    compact_min_rows: int = 64
     # TPU_MOE_TP_DECODE_NVFP4_DP: number of DP replicas whose tokens and
     # routed/shared partials are fused over the 1-D EP mesh (1 = plain TP/EPxTP).
     dp_size: int = 1
 
 
-def _row_buckets(rows_above_64: bool, dp_size: int = 1) -> tuple[int, ...]:
-    """Decode row buckets enabled for ``moe_tp_decode_nvfp4``."""
+def _row_buckets(
+    rows_above_64: bool, dp_size: int = 1, compact: bool = False
+) -> tuple[int, ...]:
+    """Decode row buckets enabled for ``moe_tp_decode_nvfp4`` (DP with the
+    compact schedule: up to 256 combined rows)."""
     if dp_size > 1:
-        return kernel.DP_ROW_BUCKETS
+        return kernel.DP_COMPACT_ROW_BUCKETS if compact else kernel.DP_ROW_BUCKETS
     return kernel.EXTENDED_ROW_BUCKETS if rows_above_64 else kernel.ROW_BUCKETS
 
 
@@ -310,19 +318,26 @@ def _admit(
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64)
     eff_dp = dp_size if allow_dp else 1
-    row_buckets = _row_buckets(rows_above_64, dp_size=eff_dp)
+    compact = bool(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT)
+    compact_min_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS)
+    row_buckets = _row_buckets(rows_above_64, dp_size=eff_dp, compact=compact)
     max_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS)
 
     def _can_use_admit(*args, topk: int, n_ranks: int) -> bool:
-        return _row_cap_ok(args[0].shape[0], max_rows) and (
-            kernel.can_use_moe_tp_decode_nvfp4(
+        def can_use(**schedule) -> bool:
+            return kernel.can_use_moe_tp_decode_nvfp4(
                 *args,
                 topk=topk,
                 n_ranks=n_ranks,
                 ag_pairs=ag_pairs,
                 exchange_pieces=exchange_pieces,
                 row_buckets=row_buckets,
+                **schedule,
             )
+
+        m = args[0].shape[0]
+        return _row_cap_ok(m, max_rows) and (
+            can_use() or (compact and m >= compact_min_rows and can_use(compact=True))
         )
 
     def _build_statics(
@@ -386,6 +401,8 @@ def _admit(
             max_rows=max_rows,
             row_gather=bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER),
             row_gather_min_rows=int(envs.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS),
+            compact=compact,
+            compact_min_rows=compact_min_rows,
             dp_size=eff_dp,
         )
 
@@ -556,7 +573,9 @@ def _dp_gather_inputs(
 
 def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     """Per-rank body under ``shard_map`` over ``axis``."""
-    row_buckets = _row_buckets(statics.rows_above_64, dp_size=statics.dp_size)
+    row_buckets = _row_buckets(
+        statics.rows_above_64, dp_size=statics.dp_size, compact=statics.compact
+    )
 
     def _above(
         x,
@@ -628,7 +647,9 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             *prequant,
         )
 
-    def _can_use(x, scores, bias, *weights, row_gather: bool = False) -> bool:
+    def _can_use(
+        x, scores, bias, *weights, row_gather: bool = False, compact: bool = False
+    ) -> bool:
         return (
             x.shape[0] in row_buckets
             and _row_cap_ok(x.shape[0], statics.max_rows)
@@ -644,16 +665,37 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 exchange_pieces=statics.exchange_pieces,
                 row_buckets=row_buckets,
                 row_gather=row_gather,
+                **({"compact": True} if compact else {}),
             )
         )
 
+    def _compact_ok(x, scores, bias, *weights) -> bool:
+        return (
+            statics.compact
+            and x.shape[0] >= statics.compact_min_rows
+            and _can_use(x, scores, bias, *weights, compact=True)
+        )
+
+    def _admissible(x, scores, bias, *weights) -> bool:
+        """Some schedule of the kernel runs this call (the DP body's gate)."""
+        return _can_use(x, scores, bias, *weights) or _compact_ok(
+            x, scores, bias, *weights
+        )
+
     def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
-        # TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER: a static choice per traced row
-        # count; the dense schedule where the gathered one does not fit VMEM.
+        # TPU_MOE_TP_DECODE_NVFP4_COMPACT / _ROW_GATHER: a static choice per
+        # traced row count (compact first); the dense schedule where neither is
+        # enabled at this row count or admitted (one expert per slot, VMEM).
+        weights = weights_and_e0[:-1]
+        compact = _compact_ok(x, scores, bias, *weights)
         row_gather = (
-            statics.row_gather
+            not compact
+            and statics.row_gather
             and x.shape[0] >= statics.row_gather_min_rows
-            and _can_use(x, scores, bias, *weights_and_e0[:-1], row_gather=True)
+            and _can_use(x, scores, bias, *weights, row_gather=True)
+        )
+        schedule = (
+            {"compact": True} if compact else {"row_gather": True} if row_gather else {}
         )
         return kernel.moe_tp_decode_nvfp4(
             x,
@@ -671,7 +713,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             w2_n_chunk=statics.w2_n_chunk,
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
-            **({"row_gather": True} if row_gather else {}),
+            **schedule,
         )
 
     if statics.dp_size <= 1:
@@ -724,14 +766,14 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         if m != n_tot:
             xp = jnp.pad(x_all, ((0, m - n_tot), (0, 0)))
             sp = jnp.pad(sc_all, ((0, m - n_tot), (0, 0)))
-            if fp8_decode._kernel_row_ok(m) and _can_use(xp, sp, bias, *weights):
+            if fp8_decode._kernel_row_ok(m) and _admissible(xp, sp, bias, *weights):
                 out_all = _decode(
                     xp, sp, bias, nv_tot, rank.reshape(()), *weights, e0.reshape(())
                 )[:n_tot]
         if (
             out_all is None
             and fp8_decode._kernel_row_ok(n_tot)
-            and _can_use(x_all, sc_all, bias, *weights)
+            and _admissible(x_all, sc_all, bias, *weights)
         ):
             out_all = _decode(
                 x_all, sc_all, bias, nv_tot, rank.reshape(()), *weights, e0.reshape(())

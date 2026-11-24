@@ -418,6 +418,8 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS: int = 0
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER: bool = False
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS: int = 48
+    TPU_MOE_TP_DECODE_NVFP4_COMPACT: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 64
     TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
@@ -3107,6 +3109,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # is as tall as the call). Default 48.
     "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS", 48
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: moe_tp_decode_nvfp4's compact
+    # schedule at row counts >= TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS on
+    # layers with one expert per ring slot (I >= 512 per rank, e.g. EPxTP4):
+    # each active expert's gate_up and down matmuls run once, on the rows
+    # routed to it gathered into a 32-row slab (an expert routed more rows
+    # takes the dense pass), and the combine is staged so the weight ring keeps
+    # 3+ slots at 192 rows. Same output bits; takes precedence over
+    # TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER. Kernel names gain -cp. Default off.
+    "TPU_MOE_TP_DECODE_NVFP4_COMPACT": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_COMPACT", default=False
+    ),
+    # With TPU_MOE_TP_DECODE_NVFP4_COMPACT: the smallest row count that runs
+    # the compact schedule. Default 64.
+    "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", 64
     ),
     # With USE_MOE_TP_DECODE_NVFP4_KERNEL: admit data-parallel expert-parallel
     # MoE layers (dp_size > 1, ep_size * tp_size == dp_size * attn_tp_size),

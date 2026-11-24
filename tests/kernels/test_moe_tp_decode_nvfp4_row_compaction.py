@@ -16,6 +16,14 @@ MXU dot row depends on its own LHS row only; XLA:CPU's FP8 dot does not
 honour that across row counts (it splits K differently for 8..48 rows), so
 the bitwise checks run the kernels' matmuls exactly (f64 products and sums of
 FP8 values are exact) or as 8-row XLA:CPU dots.
+
+Covers the compact schedule (``compact``, ``TPU_MOE_TP_DECODE_NVFP4_COMPACT``)
+the same way against the dense schedule at every row bucket up to the DP
+buckets' 192 rows, EP2xTP4-, EP4xTP4- and EP16-style lanes and the same
+routings plus "warm" ones (slab rows past the straight-line ones; experts
+routed more than 32 rows, which take the dense pass), its slot table, its VMEM
+plan and admission at GLM-5.2 shapes, its TPU 7x lowering, the op body's
+dispatch precedence and the env flags.
 """
 
 import functools
@@ -91,19 +99,23 @@ def test_row_cap_ok(monkeypatch):
     assert not any(ok(m, 8) for m in kernel.EXTENDED_ROW_BUCKETS)
 
 
-def _dispatch_harness(monkeypatch):
+def _dispatch_harness(monkeypatch, inter: int = 256):
     """The NVFP4 op body with spies on its three paths (as
     ``test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch``). ``run.row_gather``
-    holds whether the last kernel call asked for the row-gathered schedule."""
+    / ``run.compact`` hold whether the last kernel call asked for the
+    row-gathered / compact schedule. inter: the rank's intermediate size (512:
+    one expert per ring slot, as the compact schedule needs)."""
     pm = _load_precedence_modules(monkeypatch)
     _patch_tpu7x(monkeypatch)
     calls: list[tuple[str, int]] = []
-    row_gather_calls: list[bool] = []
+    schedule_calls: list[tuple[bool, bool]] = []
 
     def _spy_decode(x_in, _sc, _b, n_valid, *_rest, **_kw):
         m = int(x_in.shape[0])
         calls.append(("decode", m))
-        row_gather_calls.append(bool(_kw.get("row_gather", False)))
+        schedule_calls.append(
+            (bool(_kw.get("row_gather", False)), bool(_kw.get("compact", False)))
+        )
         rows_iota = jnp.arange(m, dtype=jnp.int32)[:, None]
         vals = jnp.where(
             rows_iota < n_valid, (rows_iota + 1).astype(BF16), jnp.zeros((m, 1), BF16)
@@ -122,9 +134,9 @@ def _dispatch_harness(monkeypatch):
     monkeypatch.setattr(pm.fp8_decode, "_tp_chain", _spy_tp_chain)
     monkeypatch.setattr(pm.adapter, "_prefill_chain", _spy_prefill)
     weights = (
-        jnp.zeros((16, 2048, 512), FP4),
-        jnp.zeros((16, 256, 2048), FP4),
-        jnp.ones((16, 4, 1, 512), F32),
+        jnp.zeros((16, 2048, 2 * inter), FP4),
+        jnp.zeros((16, inter, 2048), FP4),
+        jnp.ones((16, 4, 1, 2 * inter), F32),
         jnp.ones((16, 1, 1, 2048), F32),
         jnp.zeros((2048, 256), FP8),
         jnp.ones((256,), F32),
@@ -141,6 +153,8 @@ def _dispatch_harness(monkeypatch):
         pad_tail: int = 0,
         row_gather: bool = False,
         row_gather_min_rows: int = 48,
+        compact: bool = False,
+        compact_min_rows: int = 64,
     ):
         body = pm.adapter._op_body(
             pm.adapter._OpStatics(
@@ -156,6 +170,8 @@ def _dispatch_harness(monkeypatch):
                 max_rows=max_rows,
                 row_gather=row_gather,
                 row_gather_min_rows=row_gather_min_rows,
+                compact=compact,
+                compact_min_rows=compact_min_rows,
             ),
             n_ranks=N_RANKS,
             axis="d",
@@ -173,14 +189,16 @@ def _dispatch_harness(monkeypatch):
             jnp.zeros((1, 1), jnp.int32),
         )
         calls.clear()
-        row_gather_calls.clear()
+        schedule_calls.clear()
         out = jax.vmap(body, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
         assert out.shape == (2, n_tok, 2048)
         assert len(calls) == 1
-        run.row_gather = bool(row_gather_calls and row_gather_calls[-1])
+        last = schedule_calls[-1] if schedule_calls else (False, False)
+        run.row_gather, run.compact = last
         return calls[0], np.asarray(out[0], dtype=np.float32)
 
     run.row_gather = False
+    run.compact = False
     return run
 
 
@@ -458,6 +476,12 @@ def _fake_epilogue(spec, rank, n_valid, partial, out_ref, scr) -> None:
     out_ref[...] = arr
 
 
+def _fake_epilogue_staged(spec, rank, n_valid, out_ref, scr) -> None:
+    """The compact schedule stages its partial in out_ref itself (rows >=
+    n_valid +0), which is what _fake_epilogue writes: nothing left to do."""
+    del spec, rank, n_valid, out_ref, scr
+
+
 class _JnpWithMatmul:
     """``jax.numpy`` for the kernel module, with its matmul replaced and every
     matmul's ``(rows, K, N)`` logged."""
@@ -516,6 +540,7 @@ def cpu_kernel(monkeypatch):
     )
     monkeypatch.setattr(all_reduce, "prologue", lambda spec: None)
     monkeypatch.setattr(all_reduce, "epilogue", _fake_epilogue)
+    monkeypatch.setattr(all_reduce, "epilogue_staged", _fake_epilogue_staged)
 
     def use_matmul(fn: Any) -> list[tuple[int, int, int]]:
         log: list[tuple[int, int, int]] = []
@@ -535,6 +560,11 @@ _RG_CFGS = {
     "ep2tp4": dict(h=512, i=512, el=64, e=128, e0=64, b2=1, topk=4),
     "ep2tp4_b256": dict(h=1024, i=512, el=64, e=128, e0=0, b2=2, topk=4),
     "tp8_h1024": dict(h=1024, i=256, el=128, e=128, e0=0, b2=1, topk=4),
+    # compact (one expert per slot): EP4xTP4-style (a quarter of the routed
+    # experts local, at a middle offset) and EP16-style (I = 1024, 8 local
+    # experts at the top of the range, two w2 blocks).
+    "ep4tp4": dict(h=1024, i=512, el=32, e=128, e0=64, b2=1, topk=4),
+    "ep16": dict(h=1024, i=1024, el=8, e=128, e0=120, b2=2, topk=4),
 }
 
 
@@ -603,6 +633,13 @@ def _rg_routing(cfg: dict, m: int, mode: str, nv: int, seed: int):
             pick(r, rng.choice(remote, topk, replace=False))
     elif mode == "ties":
         scores = (rng.integers(0, 4, size=(m, e)) / 4.0).astype(np.float32)
+    elif mode == "warm":
+        # Three local experts take a third of the valid rows each (~m / 3
+        # rows: compact slab rows past the straight-line ones, or more than
+        # the slab holds), the rest random.
+        rest = np.setdiff1d(np.arange(e), local[:3])
+        for r in range(nv):
+            pick(r, [local[r % 3], *rng.choice(rest, topk - 1, replace=False)])
     else:
         raise ValueError(mode)
     x = rng.standard_normal((m, h)).astype(np.float32)
@@ -614,29 +651,54 @@ def _rg_routing(cfg: dict, m: int, mode: str, nv: int, seed: int):
     return x_bf16, scores_pad, bias_pad
 
 
-def _run_cpu_kernel(cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chunk):
-    """One rank's ``_kernel`` on CPU: (out bf16, owner f32 [m, h], routed DMAs)."""
+def _run_cpu_kernel(
+    cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chunk, compact=False
+):
+    """One rank's ``_kernel`` on CPU: (out bf16, owner f32 [m, h], routed DMAs).
+    Scratch the kernel must overwrite before reading starts as NaN (or -7)."""
     h, i, el, b2, topk = cfg["h"], cfg["i"], cfg["el"], cfg["b2"], cfg["topk"]
     b13 = h // 512
     g = kernel.group_size(i, el)
     nb = nvfp4_kernel_impl._NUM_BUFFERS
-    rows = m + 8 if row_gather else m
+    row_gather = row_gather and not compact
+    rows = m + 8 if row_gather or compact else m
+    owner_rows = m + nvfp4_kernel_impl.compact_fixed_rows(m) if compact else rows
     x_bf16, scores_pad, bias_pad = routing
     out = np.array(jnp.full((m, h), -1.0, dtype=BF16), copy=True)
-    owner = np.full((rows, h), np.nan, np.float32)
+    owner = np.full((owner_rows, h), np.nan, np.float32)
     ring_sem = _FakeSem((nb, 4 * g))
     shared_sem, hit_sem = _FakeSem((4,)), _FakeSem((1,))
     hit_rows = 4 if fast else 1
-    rg = []
-    rg_sem = _FakeSem((1,))
-    if row_gather:
+    sched = []
+    sched_sem = _FakeSem((1,))
+    if compact:
+        r_slab = nvfp4_kernel_impl._COMPACT_ROWS
+        tab = (r_slab + 1, nvfp4_kernel_impl._compact_table_width(el, 128))
+        sched = [
+            _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
+            _FakeRef(np.full(tab, -7, np.int32)),
+            _FakeRef(np.full(tab, -7, np.int32)),
+            sched_sem,
+            _FakeRef(np.full((r_slab, h), np.nan, np.float32)),
+            _FakeRef(np.full((r_slab, 128), np.nan, np.float32)),
+            _FakeRef(np.full((r_slab, _E_PAD), np.nan, np.float32)),
+            _FakeRef(np.full((r_slab, h), np.nan, np.float32)),
+        ]
+        xq = np.full((rows, h), np.nan, np.float32)
+        xs = np.full((rows, 128), np.nan, np.float32)
+    elif row_gather:
         slots = nvfp4_kernel_impl._rg_slots(m)
-        rg = [
+        sched = [
             _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
             _FakeRef(np.full((slots + 1, _E_PAD), -7, np.int32)),
             _FakeRef(np.full((slots + 1, _E_PAD), -7, np.int32)),
-            rg_sem,
+            sched_sem,
         ]
+        xq = np.full((rows, h), np.nan, np.float32)
+        xs = np.full((b13, rows, 128), np.nan, np.float32)
+    else:
+        xq = np.array(jnp.zeros((m, h), FP8), copy=True)
+        xs = np.full((b13, rows, 128), np.nan, np.float32)
     nvfp4_kernel_impl._kernel(
         _FakeRef(np.array([nv, 0, cfg["e0"]], np.int32)),
         _FakeRef(x_bf16),
@@ -659,12 +721,8 @@ def _run_cpu_kernel(cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chun
         _FakeRef(np.zeros((1, 2 * _FS), np.float32)),
         _FakeRef(np.array(jnp.zeros((_FS, h), FP8), copy=True)),
         _FakeRef(np.zeros((1, h), np.float32)),
-        _FakeRef(
-            np.full((rows, h), np.nan, np.float32)
-            if row_gather
-            else np.array(jnp.zeros((m, h), FP8), copy=True)
-        ),
-        _FakeRef(np.full((b13, rows, 128), np.nan, np.float32)),
+        _FakeRef(xq),
+        _FakeRef(xs),
         _FakeRef(owner),
         _FakeRef(np.zeros((m, h), np.float32)),
         _FakeRef(np.full((rows, _E_PAD), np.nan, np.float32)),
@@ -674,7 +732,7 @@ def _run_cpu_kernel(cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chun
         ring_sem,
         shared_sem,
         hit_sem,
-        *rg,
+        *sched,
         local_experts=el,
         group=g,
         bk2=i // b2,
@@ -684,8 +742,9 @@ def _run_cpu_kernel(cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chun
         fast=fast,
         w2_n_chunk=w2_n_chunk,
         row_gather=row_gather,
+        compact=compact,
     )
-    for sem in (ring_sem, shared_sem, hit_sem, rg_sem):
+    for sem in (ring_sem, shared_sem, hit_sem, sched_sem):
         for key, queue in sem.pending.items():
             assert not queue, f"unwaited DMA on {key}"
     return out, owner[:m], ring_sem.routed_dmas
@@ -729,6 +788,49 @@ def _rg_parity(
     assert not np.isnan(own_d).any()
     np.testing.assert_array_equal(own_r.view(np.uint32), own_d.view(np.uint32))
     np.testing.assert_array_equal(out_r.view(np.uint16), out_d.view(np.uint16))
+    assert np.all(out_d[nv:].view(np.uint16) == 0)
+    return logs
+
+
+def _cp_parity(
+    cpu_kernel,
+    cfg_name,
+    m,
+    mode,
+    *,
+    nv=None,
+    fast=True,
+    w2_n_chunk=256,
+    matmul=_exact_matmul,
+    seed=0,
+):
+    """Dense vs compact on one case: identical owner and output bits and ring
+    DMAs; returns the two matmul logs."""
+    cfg = _RG_CFGS[cfg_name]
+    nv = m - 3 if nv is None else nv
+    weights = _rg_weights(cfg, seed)
+    routing = _rg_routing(cfg, m, mode, nv, seed + 1)
+    logs, results = [], []
+    for compact in (False, True):
+        logs.append(cpu_kernel(matmul))
+        results.append(
+            _run_cpu_kernel(
+                cfg,
+                weights,
+                routing,
+                m,
+                nv,
+                row_gather=False,
+                fast=fast,
+                w2_n_chunk=w2_n_chunk,
+                compact=compact,
+            )
+        )
+    (out_d, own_d, dma_d), (out_c, own_c, dma_c) = results
+    assert dma_d == dma_c
+    assert not np.isnan(own_d).any()
+    np.testing.assert_array_equal(own_c.view(np.uint32), own_d.view(np.uint32))
+    np.testing.assert_array_equal(out_c.view(np.uint16), out_d.view(np.uint16))
     assert np.all(out_d[nv:].view(np.uint16) == 0)
     return logs
 
@@ -1021,3 +1123,290 @@ def test_row_gather_env_and_admission(monkeypatch, flag, min_rows, want):
     monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS", "-1")
     with pytest.raises(ValueError, match="ROW_GATHER_MIN_ROWS"):
         _ = env.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS
+
+
+# ---------------------------------------------------------------------------
+# Compact schedule
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("m", [16, 32, 48, 64, 96, 128, 160, 192])
+@pytest.mark.parametrize("cfg_name", ["ep2tp4", "ep4tp4", "ep16"])
+def test_compact_bitwise_vs_dense_every_bucket(cpu_kernel, cfg_name, m):
+    """Uniform routing with 3 NaN padded rows at every row bucket up to the DP
+    buckets' 192: same owner and output bits; every slab matmul is 32 rows,
+    one gate_up and one down chain per active expert (as the dense schedule),
+    and from 64 rows strictly less matmul work than the dense schedule."""
+    log_d, log_c = _cp_parity(cpu_kernel, cfg_name, m, "uniform", seed=m)
+    assert {r for r, _, _ in log_c} <= {nvfp4_kernel_impl._COMPACT_ROWS}
+    assert len(log_c) == len(log_d)
+    if m >= 64:
+        assert _lhs_rows(log_c) < _lhs_rows(log_d)
+
+
+@pytest.mark.parametrize(
+    "cfg_name, m, mode",
+    [
+        ("ep2tp4", 48, "hot"),
+        ("ep4tp4", 192, "hot"),
+        ("ep2tp4", 64, "warm"),
+        ("ep4tp4", 96, "warm"),
+        ("ep4tp4", 128, "warm"),
+        ("ep16", 192, "warm"),
+        ("ep2tp4", 96, "clustered"),
+        ("ep4tp4", 160, "adjacent"),
+        ("ep4tp4", 80, "tail"),
+        ("ep2tp4", 96, "remote_only"),
+        ("ep4tp4", 64, "ties"),
+        ("ep2tp4_b256", 80, "uniform"),
+        ("ep16", 112, "hot"),
+    ],
+)
+def test_compact_bitwise_vs_dense_skewed_routing(cpu_kernel, cfg_name, m, mode):
+    """An expert routed more rows than the slab holds (its dense pass), slab
+    rows past the straight-line ones (the gather and scatter loops), experts
+    confined to one group, an odd active count, no local expert at all, tied
+    scores, b2 = 2: same bits."""
+    _cp_parity(cpu_kernel, cfg_name, m, mode, seed=7 * m)
+
+
+@pytest.mark.parametrize("nv", [0, 1, 96])
+def test_compact_bitwise_vs_dense_valid_rows(cpu_kernel, nv):
+    """No valid row, one valid row, and every row valid."""
+    _cp_parity(cpu_kernel, "ep4tp4", 96, "uniform", nv=nv, seed=nv)
+
+
+def test_compact_bitwise_vs_dense_slow_schedule_and_chunks(cpu_kernel):
+    """fast=False (conditional refills), with and without slab tails, and
+    w2_n_chunk = h (one output chunk)."""
+    _cp_parity(cpu_kernel, "ep4tp4", 96, "uniform", fast=False, seed=3)
+    _cp_parity(cpu_kernel, "ep2tp4", 64, "warm", fast=False, seed=4)
+    _cp_parity(cpu_kernel, "ep4tp4", 128, "warm", w2_n_chunk=1024, seed=5)
+
+
+@pytest.mark.parametrize("cfg_name, m", [("ep2tp4", 64), ("ep4tp4", 192)])
+def test_compact_bitwise_vs_dense_xla_cpu_dots(cpu_kernel, cfg_name, m):
+    """XLA:CPU's own FP8 dot, run 8 rows at a time in both schedules."""
+    _cp_parity(cpu_kernel, cfg_name, m, "uniform", matmul=_row_chunked_matmul, seed=5)
+
+
+def test_compact_dense_pass_geometry(cpu_kernel):
+    """A hot expert (routed more rows than the slab holds) gets one dense
+    pass over all m rows beside its empty slab pass; the other experts keep
+    32-row slabs."""
+    log_d, log_c = _cp_parity(cpu_kernel, "ep4tp4", 64, "hot", seed=22)
+    cfg = _RG_CFGS["ep4tp4"]
+    per_expert = cfg["h"] // 512 + cfg["b2"] * (cfg["h"] // 256)
+    assert {r for r, _, _ in log_c} == {nvfp4_kernel_impl._COMPACT_ROWS, 64}
+    assert sum(r == 64 for r, _, _ in log_c) == per_expert
+    assert len(log_c) == len(log_d) + per_expert
+
+
+def test_compact_slot_table():
+    """_store_slot_table against a numpy reference: every local expert's
+    routed rows (NaN weights count) ascending, the dummy row m after them,
+    the full count (also above the slab's 32 rows) in the last row, nothing
+    for lanes past the local experts."""
+    rng = np.random.default_rng(0)
+    r = nvfp4_kernel_impl._COMPACT_ROWS
+    for m, e_pad, local, e0 in (
+        (16, 128, 32, 64),
+        (192, 256, 64, 128),
+        (48, 128, 8, 120),
+    ):
+        wtab = np.where(
+            rng.random((m, e_pad)) < 0.1, rng.random((m, e_pad)), 0.0
+        ).astype(np.float32)
+        wtab[3, e0 + 1] = np.nan
+        wtab[:, e0 + 2] = 0.5
+        w = nvfp4_kernel_impl._compact_table_width(local, 128)
+        tab = _FakeRef(np.full((r + 1, w), -7, np.int32))
+        nvfp4_kernel_impl._store_slot_table(
+            jnp.asarray(wtab), jnp.int32(e0), local, tab
+        )
+        got = np.asarray(tab[...])
+        for e in range(w):
+            hit = (wtab[:, e0 + e] != 0) if e < local else np.zeros(m, bool)
+            rows = np.nonzero(hit)[0]
+            assert got[r, e] == len(rows), (m, e)
+            want = [*rows[:r].tolist(), *[m] * (r - min(len(rows), r))]
+            assert got[:r, e].tolist() == want, (m, e)
+
+
+GLM52_DP_EP4TP4 = dict(h=6144, e=256, i=512, fs=256, topk=8, b13=512, b2=512, ep=4)
+
+
+def test_compact_admission_and_vmem_at_glm52_dp_shapes(monkeypatch):
+    """At GLM-5.2 DP2 x TP8 EP4xTP4 shapes (16 ranks, 64 local experts) the
+    compact schedule admits every DP row bucket below the VMEM cap and keeps
+    3+ ring slots through 192 rows, where the row-gathered schedule drops to
+    2; a layer with two experts per slot (TP8, I = 256) refuses it. Kernel
+    names gain -cp (and not -rg)."""
+    info = _tpu7x()
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    cap = int(info.vmem_capacity_bytes * nvfp4_kernel_impl.VMEM_FRACTION)
+    cfg, n = GLM52_DP_EP4TP4, 16
+    for m in kernel.DP_ROW_BUCKETS:
+        shapes = _glm_shapes(m, cfg)
+        assert kernel.can_use_moe_tp_decode_nvfp4(
+            *shapes,
+            topk=8,
+            n_ranks=n,
+            ag_pairs=16,
+            exchange_pieces=16,
+            row_buckets=kernel.DP_ROW_BUCKETS,
+            compact=True,
+        ), m
+        spec = all_reduce.make_spec(n, m, 6144, 16, 16)
+        args = (m, 6144, 512, 12, 1, 1, 256, 256, info, spec)
+        plan = nvfp4_kernel_impl._select_vmem_plan(
+            *args, compact=True, local_experts=64
+        )
+        assert plan is not None and plan[2] <= cap and plan[0] >= 3, (m, plan)
+        if m == 192:
+            rg = nvfp4_kernel_impl._select_vmem_plan(*args, row_gather=True)
+            assert rg is not None and rg[0] < plan[0], (rg, plan)
+    assert not kernel.can_use_moe_tp_decode_nvfp4(
+        *_glm_shapes(64, GLM52_TP8),
+        topk=8,
+        n_ranks=N_RANKS,
+        row_buckets=kernel.EXTENDED_ROW_BUCKETS,
+        compact=True,
+    )
+    name = kernel.kernel_name(64, 192, 6144, 512, 256, n, 256, True)
+    assert kernel.kernel_name(
+        64, 192, 6144, 512, 256, n, 256, True, row_gather=True, compact=True
+    ) == (name + "-cp")
+
+
+def test_compact_tpu7x_lowering(monkeypatch):
+    """The compact kernel lowers for TPU 7x at GLM-5.2 EP2xTP4 shapes, named
+    -cp, and refuses layers with two experts per ring slot."""
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("d",))
+    sds = jax.ShapeDtypeStruct
+    P = jax.sharding.PartitionSpec
+    specs = (P("d"), P("d"), P(), P("d"), P("d"), P("d")) + (P("d"),) * 8
+    for m in (64, 128):
+        shapes = _glm_shapes(m, GLM52_EP2TP4)
+        args = (
+            *shapes[:3],
+            sds((1,), jnp.int32),
+            sds((1, 1), jnp.int32),
+            sds((1, 1), jnp.int32),
+            *shapes[3:],
+        )
+
+        def body(x, s, b, nv, r, e0, *ws):
+            return kernel.moe_tp_decode_nvfp4(
+                x,
+                s,
+                b,
+                nv[0],
+                r.reshape(()),
+                *ws,
+                e0.reshape(()),
+                routed_scale=ROUTED_SCALE,
+                topk=8,
+                n_ranks=N_RANKS,
+                fast=True,
+                hbm_operands=True,
+                compact=True,
+            )
+
+        fn = jax.jit(
+            jax.shard_map(
+                body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+            )
+        )
+        hlo = fn.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+        assert "tpu_custom_call" in hlo
+        assert f"-m_{m}-" in hlo and "-fast-cp" in hlo
+    with pytest.raises(ValueError, match="one expert per ring slot"):
+        jax.eval_shape(
+            functools.partial(
+                kernel.moe_tp_decode_nvfp4,
+                routed_scale=ROUTED_SCALE,
+                topk=8,
+                n_ranks=N_RANKS,
+                compact=True,
+            ),
+            *_glm_shapes(64, GLM52_TP8)[:3],
+            sds((), jnp.int32),
+            sds((), jnp.int32),
+            *_glm_shapes(64, GLM52_TP8)[3:],
+        )
+
+
+def test_compact_op_body_dispatch(monkeypatch):
+    """With one expert per slot the op body asks for the compact schedule from
+    its minimum row count (padded counts included), ahead of the row-gathered
+    one, and for the row-gathered / dense one below it or with it off."""
+    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
+    run = _dispatch_harness(monkeypatch, inter=512)
+    for n_tok, cp, rg in ((16, False, False), (48, False, True), (64, True, False)):
+        assert run(n_tok, max_rows=0, row_gather=True, compact=True)[0] == (
+            "decode",
+            n_tok,
+        )
+        assert (run.compact, run.row_gather) == (cp, rg), n_tok
+    run(96, max_rows=0, compact=True)
+    assert (run.compact, run.row_gather) == (True, False)
+    run(96, max_rows=0, compact=False)
+    assert not run.compact
+    run(48, max_rows=0, compact=True, compact_min_rows=48)
+    assert run.compact
+    assert run(40, max_rows=0, pad_rows=True, compact=True, compact_min_rows=48)[0] == (
+        "decode",
+        48,
+    )
+    assert run.compact
+    assert run(80, max_rows=64, compact=True)[0] == ("tp_chain", 80)
+
+
+def test_compact_op_body_two_experts_per_slot(monkeypatch):
+    """Two experts per ring slot (I = 256): never compact; the row-gathered
+    schedule where enabled."""
+    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
+    run = _dispatch_harness(monkeypatch, inter=256)
+    run(64, max_rows=0, row_gather=True, compact=True)
+    assert (run.compact, run.row_gather) == (False, True)
+    run(64, max_rows=0, compact=True)
+    assert (run.compact, run.row_gather) == (False, False)
+
+
+@pytest.mark.parametrize(
+    "flag, min_rows, want",
+    [("", "", (False, 64)), ("1", "", (True, 64)), ("1", "96", (True, 96))],
+)
+def test_compact_env_and_admission(monkeypatch, flag, min_rows, want):
+    """Env parsing and the op statics admission records."""
+    env: Any = envs
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT", flag)
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", min_rows)
+    parsed = (
+        env.TPU_MOE_TP_DECODE_NVFP4_COMPACT,
+        env.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS,
+    )
+    assert parsed == want
+    rt = _load_runtime_modules(monkeypatch)
+    t = rt.torch
+    adapter = rt.adapter
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
+    monkeypatch.delenv(_MAX_ROWS_ENV, raising=False)
+    shared_tensors = (
+        t.zeros(6144, 512, dtype=t.float8_e4m3fn),
+        t.zeros(512, dtype=t.float32),
+        t.zeros(256, 6144, dtype=t.float8_e4m3fn),
+        t.zeros(6144, dtype=t.float32),
+    )
+    monkeypatch.setattr(
+        adapter.fp8_decode, "_shared_slice", lambda _r: shared_tensors, raising=False
+    )
+    adm = adapter._admit(_tp8_runner(rt), N_RANKS)
+    assert not isinstance(adm, str), adm
+    assert (adm.statics.compact, adm.statics.compact_min_rows) == want
+    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", "-1")
+    with pytest.raises(ValueError, match="COMPACT_MIN_ROWS"):
+        _ = env.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS

@@ -1452,7 +1452,10 @@ def derive_offload_namespace(
 
     cache_dtype_cfg = getattr(vllm_config.cache_config, "cache_dtype", None)
     if is_turboquant_kv_cache_dtype(cache_dtype_cfg):
-        material_fields += ("tpu-raiden-offload-tq", str(cache_dtype_cfg).lower().strip())
+        material_fields += (
+            "tpu-raiden-offload-tq",
+            str(cache_dtype_cfg).lower().strip(),
+        )
     if block_major_contract is not None:
         # Block-major layout bundles per-block bytes across layers; salt the namespace
         # with the layout fingerprint to isolate cache entries and prevent collisions

@@ -355,3 +355,158 @@ def test_standalone_fused_qb_absorb_jax_matches_reference(monkeypatch):
         np.asarray(got_pe).view(np.uint16), np.asarray(want_pe).view(np.uint16)
     )
 
+
+def test_standalone_prequant_fused_qb_absorb_jax_and_env(monkeypatch):
+    """_standalone_prequant_fused_qb_absorb_jax matches prequant matmul +
+    absorb_q_head at T=80 with race detection, and env flag is registered."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.mla import absorb_q as aq
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor,
+        xla_prequantized_matmul,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+        _standalone_prequant_fused_qb_absorb_jax,
+    )
+
+    assert envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS >= 0
+    monkeypatch.setenv("TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", "64")
+    assert envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS == 64
+
+    pallas_call = pl.pallas_call
+    monkeypatch.setattr(
+        pl,
+        "pallas_call",
+        lambda *a, **kw: pallas_call(
+            *a, **kw, interpret=pltpu.InterpretParams(detect_races=True)
+        ),
+    )
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+
+    tokens, q_dim, heads, head_dim, nope, rank_dim = 80, 256, 16, 256, 192, 128
+    ks = jax.random.split(jax.random.key(99), 3)
+    q_c = jax.random.normal(ks[0], (tokens, q_dim), dtype=jnp.bfloat16)
+    q_q, q_s = quantize_tensor(q_c, jnp.float8_e4m3fn)
+    w_qb, s_qb = quantize_tensor(
+        jax.random.normal(ks[1], (q_dim, heads * head_dim)) * 0.05,
+        jnp.float8_e4m3fn,
+        dim=0,
+    )
+    s_qb = s_qb.reshape(-1)
+    w_uk = (jax.random.normal(ks[2], (heads, nope, rank_dim)) * 0.05).astype(
+        jnp.bfloat16
+    )
+
+    pltpu.reset_tpu_interpret_mode_state()
+    got_nope, got_pe = jax.block_until_ready(
+        jax.jit(_standalone_prequant_fused_qb_absorb_jax)(q_q, q_s, w_qb, s_qb, w_uk)
+    )
+    if jax.device_count() == 1:
+        assert not interpret_pallas_call.races.races_found
+
+    q_proj = xla_prequantized_matmul(q_q, q_s, w_qb, s_qb, jnp.bfloat16)
+    want_nope_pad, want_pe_pad = aq.absorb_q_head(
+        jnp.pad(q_proj, ((0, 256 - tokens), (0, 0))), w_uk
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got_nope).view(np.uint16),
+        np.asarray(want_nope_pad[:tokens]).view(np.uint16),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got_pe).view(np.uint16),
+        np.asarray(want_pe_pad[:tokens]).view(np.uint16),
+    )
+
+
+@pytest.mark.parametrize(
+    ("min_tokens", "tokens", "expect_path"),
+    [
+        (64, 96, "standalone_decode_fused"),
+        (64, 32, "plain_qb"),
+        (0, 96, "plain_qb"),
+    ],
+)
+def test_decode_fused_qb_absorb_wrapper_routing(
+    monkeypatch, min_tokens, tokens, expect_path
+):
+    """TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS routes prequantized decode buckets
+    > min_tokens to _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP without touching
+    _nq_qb_slot, and leaves <= min_tokens or min_tokens=0 on q_b_proj."""
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op as mao
+
+    monkeypatch.setattr(envs, "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", min_tokens)
+    monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
+
+    calls = []
+    heads, nope, kv_lora = 64, 192, 512
+    w_uk_t = torch.zeros(heads, nope, kv_lora, dtype=torch.bfloat16)
+    qb_w = torch.zeros(1536, heads * 256, dtype=torch.float8_e4m3fn)
+    qb_s = torch.ones(heads * 256, dtype=torch.float32)
+
+    monkeypatch.setattr(
+        mao, "_w_uk_t_for_absorb", lambda mla_attn, dcp_q_replicate: w_uk_t
+    )
+    monkeypatch.setattr(
+        mao,
+        "_qb_absorb_operands",
+        lambda q_b_layer, use_prequant=False: (qb_w, qb_s, "prequant"),
+    )
+    monkeypatch.setattr(
+        mao,
+        "_STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP",
+        lambda xq, xs, w, s, uk: (
+            calls.append("standalone_decode_fused"),
+            (
+                torch.zeros(xq.shape[0], heads, kv_lora),
+                torch.zeros(xq.shape[0], heads, 128),
+            ),
+        )[1],
+    )
+
+    class _PlainQB:
+        weight = qb_w
+        weight_scale = qb_s
+        side = None
+
+        def __call__(self, x):
+            calls.append("plain_qb")
+            return (torch.zeros(x.shape[0], heads * 256),)
+
+    q_c = torch.zeros(tokens, 1536, dtype=torch.bfloat16)
+    q_xq = SimpleNamespace(
+        device=SimpleNamespace(type="tpu"),
+        dim=lambda: 2,
+        shape=(tokens, 1536),
+    )
+    q_xs = torch.ones(tokens, 1, dtype=torch.float32)
+    q_c_fp8 = (q_xq, q_xs)
+
+    w = object.__new__(VllmMultiHeadLatentAttentionWrapper)
+    w.dcp_q_replicate = True
+    w.decode_prologue = True
+    w._rope_neox_permuted = True
+    w.qk_head_dim = 256
+    w.mla_attn = SimpleNamespace(W_UK_T_dcp_qrep=w_uk_t, W_UK_T_dcp_qrep_scale=None)
+    w._nq_qb_slot = SimpleNamespace(value=None)
+    w.q_b_proj = _PlainQB()
+
+    ql_nope_absorbed, q = w._project_standalone_prequant_q_b(q_c, q_c_fp8, None)
+
+    assert calls == [expect_path]
+    if expect_path == "standalone_decode_fused":
+        assert ql_nope_absorbed is not None and q.dim() == 3
+        assert w._nq_qb_slot.value is None
+    else:
+        assert ql_nope_absorbed is None and q.shape == (tokens, heads * 256)
+        assert w._nq_qb_slot.value == q_c_fp8
+

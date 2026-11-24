@@ -1775,7 +1775,13 @@ def combine(
     h = slab.shape[1] * _LANES
     chunks = token_chunks(tokens)
     chunk = tokens // chunks
-    fused = scatter and cs_table is not None and combine_scatter.supports(chunk, h)
+    fused = (
+        scatter
+        and cs_table is not None
+        and combine_scatter.supports(
+            chunk, h, cores=combine_scatter.rc.cores_of_table(cs_table)
+        )
+    )
     outs = []
     for c in range(chunks):
         rows = slice(c * chunk, (c + 1) * chunk)

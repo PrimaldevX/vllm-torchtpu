@@ -335,19 +335,45 @@ def _fused_qb_vmem_bytes(
     return fixed + block_t * per_tok
 
 
+def _fused_qb_block_t(
+    tokens: int,
+    k_dim: int,
+    head_dim: int,
+    nope: int,
+    rank: int,
+    vmem_limit: int,
+) -> int:
+    """Block token height for `fused_qb_absorb`: 256 or 128 when evenly divisible
+    and VMEM fits, else `tokens` directly for smaller 16-aligned buckets."""
+    if (
+        tokens >= 256
+        and tokens % 256 == 0
+        and _fused_qb_vmem_bytes(256, k_dim, head_dim, nope, rank) <= vmem_limit
+    ):
+        return 256
+    if tokens >= _FUSED_QB_LANES and tokens % _FUSED_QB_LANES == 0:
+        return _FUSED_QB_LANES
+    return tokens
+
+
 def can_use_fused_qb_absorb(
     q_q: jax.Array,
     q_scale: jax.Array,
     w_qb: jax.Array,
     s_qb: jax.Array,
     w_uk_t: jax.Array,
+    *,
+    min_tokens: int = MIN_TOKENS,
 ) -> bool:
     """Whether `fused_qb_absorb` serves these shapes and dtypes."""
     if q_q.ndim != 2 or w_qb.ndim != 2 or s_qb.ndim != 1 or w_uk_t.ndim != 3:
         return False
     tokens, k_dim = q_q.shape
     heads, nope, rank = w_uk_t.shape
-    if tokens < MIN_TOKENS or tokens % _FUSED_QB_LANES != 0:
+    if min_tokens >= MIN_TOKENS:
+        if tokens < min_tokens or tokens % _FUSED_QB_LANES != 0:
+            return False
+    elif tokens < min_tokens or tokens % 16 != 0:
         return False
     if k_dim <= 0 or k_dim % _FUSED_QB_LANES != 0:
         return False
@@ -373,7 +399,14 @@ def can_use_fused_qb_absorb(
     except ValueError:
         return False
     vmem_limit = info.vmem_capacity_bytes * 3 // 4
-    if _fused_qb_vmem_bytes(128, k_dim, head_dim, nope, rank) > vmem_limit:
+    check_bt = _fused_qb_block_t(tokens, k_dim, head_dim, nope, rank, vmem_limit)
+    if check_bt < _FUSED_QB_LANES:
+        check_bt = tokens
+    elif (
+        _fused_qb_vmem_bytes(_FUSED_QB_LANES, k_dim, head_dim, nope, rank) > vmem_limit
+    ):
+        return False
+    if _fused_qb_vmem_bytes(check_bt, k_dim, head_dim, nope, rank) > vmem_limit:
         return False
     return info.num_cores == 1 and info.is_matmul_supported(
         jnp.float8_e4m3fn, jnp.float8_e4m3fn
@@ -398,14 +431,7 @@ def fused_qb_absorb(
     lanes = _FUSED_QB_LANES
     pe_lanes = HEAD_TAIL_LANES
     vmem_limit = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
-    block_t = (
-        256
-        if (
-            tokens % 256 == 0
-            and _fused_qb_vmem_bytes(256, k_dim, head_dim, nope, rank) <= vmem_limit
-        )
-        else 128
-    )
+    block_t = _fused_qb_block_t(tokens, k_dim, head_dim, nope, rank, vmem_limit)
     q_s_b = jnp.broadcast_to(q_scale.reshape(tokens, 1), (tokens, lanes))
     s_qb_2d = s_qb.reshape(1, heads * head_dim)
     bf16, f32 = jnp.bfloat16, jnp.float32

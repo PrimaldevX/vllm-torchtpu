@@ -1403,7 +1403,8 @@ def _rotated_tables(mesh) -> tuple | None:
         rotated_collectives.peer_table(places, "all_gather"),
         rotated_collectives.peer_table(places, "reduce_scatter"),
         combine_scatter.scatter_table(places)
-        if envs.TPU_MOE_PREFILL_COMBINE_SCATTER and len(places) == combine_scatter.CORES
+        if envs.TPU_MOE_PREFILL_COMBINE_SCATTER
+        and len(places) in combine_scatter.SUPPORTED_CORES
         else None,
     )
 

@@ -433,3 +433,79 @@ def test_flat_2d_tpu7x_mosaic_export_layout():
         "dense<[2, 1, 0]> : tensor<3xindex>]"
     )
     assert expected_layouts in custom_calls[0]
+
+
+@pytest.mark.parametrize("tokens", [64, 80, 96, 112, 128, 160, 192, 224])
+def test_fused_qb_absorb_decode_buckets_export_and_gates(monkeypatch, tokens):
+    """min_tokens=16 admits 16-aligned decode/mixed buckets and lowers to TPU_7X,
+    while the default min_tokens=MIN_TOKENS keeps rejecting < 256."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+
+    info_7x = tpu_info.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info_7x)
+    monkeypatch.setattr(tpu_info, "get_tpu_info", lambda: info_7x)
+
+    f8 = jnp.float8_e4m3fn
+    q_q = jax.ShapeDtypeStruct((tokens, 1536), f8)
+    q_s = jax.ShapeDtypeStruct((tokens,), jnp.float32)
+    w_qb = jax.ShapeDtypeStruct((1536, 64 * 256), f8)
+    s_qb = jax.ShapeDtypeStruct((64 * 256,), jnp.float32)
+    w_uk = jax.ShapeDtypeStruct((64, 192, 512), jnp.bfloat16)
+
+    assert not can_use_fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk)
+    assert can_use_fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk, min_tokens=16)
+
+    exp = jax.export.export(jax.jit(fused_qb_absorb), platforms=("tpu",))(
+        q_q, q_s, w_qb, s_qb, w_uk
+    )
+    assert f"fused_qb_absorb_t{tokens}_h64" in exp.mlir_module()
+
+
+@pytest.mark.parametrize("tokens", [80, 96, 160])
+def test_fused_qb_absorb_decode_bucket_bit_identical(monkeypatch, tokens):
+    """Non-128 decode buckets match prequant matmul + absorb_q_head bit-for-bit."""
+    from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor,
+        xla_prequantized_matmul,
+    )
+
+    grids = []
+    pallas_call = pl.pallas_call
+    monkeypatch.setattr(
+        pl,
+        "pallas_call",
+        lambda *a, **kw: (
+            grids.append(kw["grid"]),
+            pallas_call(*a, **kw, interpret=pltpu.InterpretParams(detect_races=True)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+
+    heads, k_dim, head_dim, nope, rank = 16, 256, 256, 192, 256
+    ks = jax.random.split(jax.random.key(700 + tokens), 3)
+    q_c = jax.random.normal(ks[0], (tokens, k_dim), dtype=jnp.bfloat16)
+    q_q, q_s = quantize_tensor(q_c, jnp.float8_e4m3fn)
+    w_qb, s_qb = quantize_tensor(
+        jax.random.normal(ks[1], (k_dim, heads * head_dim)) * 0.05,
+        jnp.float8_e4m3fn,
+        dim=0,
+    )
+    s_qb = s_qb.reshape(-1)
+    w_uk = (jax.random.normal(ks[2], (heads, nope, rank)) * 0.05).astype(jnp.bfloat16)
+
+    got_nope, got_pe = fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk)
+    assert grids == [(heads // 8, 1)]
+    q_proj = xla_prequantized_matmul(q_q, q_s, w_qb, s_qb, jnp.bfloat16)
+    want_nope_pad, want_pe_pad = absorb_q_head(
+        jnp.pad(q_proj, ((0, 256 - tokens), (0, 0))), w_uk
+    )
+    np.testing.assert_array_equal(_bits16(got_nope), _bits16(want_nope_pad[:tokens]))
+    np.testing.assert_array_equal(_bits16(got_pe), _bits16(want_pe_pad[:tokens]))

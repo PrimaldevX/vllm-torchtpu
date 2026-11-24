@@ -403,6 +403,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_LATENT_NORMS_LOCAL: bool = False
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
+    TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_MTP_EH_PROJ_TP: bool = False
@@ -2979,11 +2980,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_PREFILL_ROTATED_COLLECTIVES": env_bool(
         "TPU_MOE_PREFILL_ROTATED_COLLECTIVES"
     ),
-    # With TPU_MOE_PREFILL_ROTATED_COLLECTIVES: every combine chunk of the split
-    # MoE op runs its combine and its reduce-scatter in one kernel
-    # (fused_moe_prefill/combine_scatter.py): each row block enters the rotated
-    # halving-doubling as soon as it is summed, so the chip links work beside
-    # the combine. Bitwise the combine followed by the rotated reduce-scatter.
+    # With TPU_MOE_PREFILL_ROTATED_COLLECTIVES on a 2x2x2 or 2x2x1 slice: every
+    # combine chunk of the split MoE op runs its combine and its reduce-scatter
+    # in one kernel (fused_moe_prefill/combine_scatter.py): each row block
+    # enters the rotated halving-doubling as soon as it is summed, so the chip
+    # links work beside the combine. Bitwise the combine followed by the rotated
+    # reduce-scatter.
     "TPU_MOE_PREFILL_COMBINE_SCATTER": env_bool("TPU_MOE_PREFILL_COMBINE_SCATTER"),
     # With TPU_PREFILL_SEQ_PARALLEL on a 2x2x2 slice of 2-core chips: o_proj's
     # reduce-scatter and the latents' all-gather run as rotated
@@ -3008,6 +3010,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # latent so the intermediate bf16 q tensor stays in VMEM per 8-head group
     # instead of round-tripping through HBM. Bit-identical.
     "TPU_PREFILL_FUSED_QB_ABSORB": env_bool("TPU_PREFILL_FUSED_QB_ABSORB"),
+    # With TPU_FUSED_NORM_QKVA on standalone (e.g. skip_topk) decode/mixed
+    # backbone buckets > bucket_gate_edge(m) when > 0: fuse prequantized
+    # q_b_proj and absorb_q_head into one Pallas kernel instead of writing q to
+    # HBM and running XLA's absorb_q. Indexer-overlapped layers stay untouched.
+    "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
+        "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
+    ),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
     # inside the rotated reduce-scatter kernel, each row block computed in the
     # order it is sent and sent while the next is computed, so the matmul

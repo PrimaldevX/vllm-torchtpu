@@ -179,6 +179,58 @@ _STANDALONE_FUSED_QB_ABSORB_OP = pallas.jax_op(
 )
 _STANDALONE_FUSED_QB_ABSORB_OP.register_fake(_fake_standalone_fused_qb_absorb)
 
+
+def _standalone_prequant_fused_qb_absorb_jax(
+    q_q: jax.Array,
+    q_scale: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Standalone prequantized `q_b_proj + absorb_q_head` for decode/mixed
+    non-overlap backbone layers (e.g. `skip_topk`)."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        absorb_q_full,
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
+
+    q_s_f32 = q_scale.astype(jnp.float32).reshape(-1)
+    s_qb_f32 = s_qb.astype(jnp.float32).reshape(-1)
+    w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+    if can_use_fused_qb_absorb(q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16, min_tokens=16):
+        return fused_qb_absorb(q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16)
+    q_proj = xla_prequantized_matmul(
+        q_q, q_s_f32.reshape(q_q.shape[0], 1), w_qb, s_qb_f32, jnp.bfloat16
+    )
+    return absorb_q_full(q_proj, w_uk_bf16)
+
+
+def _fake_standalone_prequant_fused_qb_absorb(
+    q_q: torch.Tensor,
+    q_scale: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del q_scale, w_qb, s_qb
+    t = q_q.shape[0]
+    heads, _, rank_dim = w_uk_t.shape
+    return (
+        w_uk_t.new_empty((t, heads, rank_dim)),
+        w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+    )
+
+
+_STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP = pallas.jax_op(
+    "pallas::mla_standalone_prequant_fused_qb_absorb",
+    _standalone_prequant_fused_qb_absorb_jax,
+)
+_STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
+    _fake_standalone_prequant_fused_qb_absorb
+)
+
 # Skip indexer scoring when every sequence in the batch is shorter than
 # `index_topk`, where the top-k is the identity and the scores decide nothing.
 # The guard is batch-wide, so this fires during warmup and on short-context
@@ -3412,6 +3464,54 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         """The projection that produces `q`, whichever of the two is wired."""
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
 
+    def _project_standalone_prequant_q_b(
+        self,
+        q_c: torch.Tensor,
+        q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+        llama_4_scaling: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """Project ``q_c`` via decode prequant fused q_b absorb or plain q_b_proj."""
+        assert self.q_b_proj is not None
+        decode_fused_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
+        w_uk_t_dec = (
+            _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+            if (
+                decode_fused_min > 0
+                and q_c_fp8 is not None
+                and self.dcp_q_replicate
+                and getattr(self, "decode_prologue", False)
+                and getattr(self, "_rope_neox_permuted", False)
+                and llama_4_scaling is None
+                and self.qk_head_dim % 128 == 0
+                and vllm_compilation_backends.model_tag == "backbone"
+                and q_c_fp8[0].device.type == "tpu"
+                and q_c_fp8[0].dim() == 2
+                and q_c_fp8[0].shape[0] > envs.bucket_gate_edge(decode_fused_min)
+            )
+            else None
+        )
+        operands_dec = (
+            _qb_absorb_operands(self.q_b_proj, use_prequant=True)
+            if w_uk_t_dec is not None
+            else None
+        )
+        if (
+            w_uk_t_dec is not None
+            and operands_dec is not None
+            and operands_dec[2] == "prequant"
+        ):
+            assert q_c_fp8 is not None
+            qb_w, qb_s, _ = operands_dec
+            qb_xq, qb_xs = q_c_fp8
+            return _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP(
+                qb_xq, qb_xs, qb_w, qb_s, w_uk_t_dec
+            )
+        qb_slot = getattr(self, "_nq_qb_slot", None)
+        if q_c_fp8 is not None and qb_slot is not None:
+            # q_b_proj's XLA matmul takes the norm's fp8 q_c.
+            qb_slot.value = q_c_fp8
+        return None, self.q_b_proj(q_c)[0]
+
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         if hasattr(super(), "process_weights_after_loading"):
             # torch's stubs resolve this hasattr-guarded method as a Tensor.
@@ -3627,11 +3727,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             w_uk_t_standalone,
                         )
                     else:
-                        qb_slot = getattr(self, "_nq_qb_slot", None)
-                        if q_c_fp8 is not None and qb_slot is not None:
-                            # q_b_proj's XLA matmul takes the norm's fp8 q_c.
-                            qb_slot.value = q_c_fp8
-                        q = self.q_b_proj(q_c)[0]
+                        ql_nope_absorbed, q = self._project_standalone_prequant_q_b(
+                            q_c, q_c_fp8, llama_4_scaling
+                        )
             else:
                 assert self.kv_a_proj_with_mqa is not None, (
                     "kv_a_proj_with_mqa is required when q_lora_rank is None"

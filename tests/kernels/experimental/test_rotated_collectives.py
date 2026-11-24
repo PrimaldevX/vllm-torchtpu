@@ -172,11 +172,15 @@ def test_glm52_tp8_fused_oproj_rs_fits_vmem():
 
 # combine_scatter's routes per token, by worker part and result key.
 COMBINE_PARTS = {"combine_scatter_2_routes": 2, "combine_scatter_1_route": 1}
-WORKER_PARTS = ("collectives", "collectives_8", *COMBINE_PARTS)
+COMBINE_8_PARTS = {
+    "8c_combine_scatter_2_routes": 2,
+    "8c_combine_scatter_1_route": 1,
+}
+WORKER_PARTS = ("collectives", "collectives_8", *COMBINE_PARTS, *COMBINE_8_PARTS)
 
 
 def _start_worker(part):
-    devs = 8 if part == "collectives_8" else N
+    devs = 8 if (part == "collectives_8" or part in COMBINE_8_PARTS) else N
     flags = os.environ.get("XLA_FLAGS", "")
     env = dict(
         os.environ,
@@ -225,6 +229,7 @@ KERNEL_CASES = [
     *BASE_KERNEL_CASES,
     *(f"8c_{c}" for c in BASE_KERNEL_CASES),
     *COMBINE_PARTS,
+    *COMBINE_8_PARTS,
 ]
 
 
@@ -395,16 +400,18 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
     return result
 
 
-def _combine_case(run, rng, topk):
-    """combine_scatter of the smallest chunk it takes (512 tokens, 384 lanes),
+def _combine_case(run, rng, topk, *, places=SHUFFLED):
+    """combine_scatter of the smallest chunk it takes (512 tokens, 384/256 lanes),
     the race detector on for a single route only (see the module docstring)."""
-    tokens, hidden, slab_rows = 512, 384, 64
-    table = jnp.asarray(combine_scatter.scatter_table(SHUFFLED))
-    slab = _ints(rng, 2, (N, slab_rows, hidden // rc.LANES, rc.LANES), jnp.bfloat16)
-    coeff = _ints(rng, 2, (N, tokens, topk), np.float32)
-    slab_row = rng.integers(0, slab_rows, (N, tokens, topk)).astype(np.int32)
+    cores = len(places)
+    nsub = rc.spec_for(cores).nsub
+    tokens, hidden, slab_rows = 512, nsub * rc.LANES, 64
+    table = jnp.asarray(combine_scatter.scatter_table(places))
+    slab = _ints(rng, 2, (cores, slab_rows, hidden // rc.LANES, rc.LANES), jnp.bfloat16)
+    coeff = _ints(rng, 2, (cores, tokens, topk), np.float32)
+    slab_row = rng.integers(0, slab_rows, (cores, tokens, topk)).astype(np.int32)
     picked = np.take_along_axis(
-        np.asarray(slab, np.float32).reshape(N, slab_rows, 1, hidden),
+        np.asarray(slab, np.float32).reshape(cores, slab_rows, 1, hidden),
         slab_row[..., None],
         axis=1,
     )
@@ -418,7 +425,7 @@ def _combine_case(run, rng, topk):
         slab_row,
         detect_races=topk == 1,
     )
-    return _checked(out, races, _exact_scatter(combined, 1))
+    return _checked(out, races, _exact_scatter(combined, 1, cores=cores))
 
 
 def _worker(part):
@@ -429,10 +436,55 @@ def _worker(part):
     elif part in COMBINE_PARTS:
         run = _interpreter(cores=N)
         result = {part: _combine_case(run, rng, COMBINE_PARTS[part])}
+    elif part in COMBINE_8_PARTS:
+        run = _interpreter(cores=8)
+        result = {
+            part: _combine_case(run, rng, COMBINE_8_PARTS[part], places=SHUFFLED_8)
+        }
     else:
         run = _interpreter(cores=N)
         result = _collective_cases(run, rng, places=SHUFFLED, prefix="")
     print("RESULT " + json.dumps(result), flush=True)
+
+
+def test_8c_combine_scatter_tpu7x_export_and_axes(monkeypatch):
+    """8-core combine_scatter lowers to TPU_7X for GLM-5.2 chunk shapes and supports
+    non-(x,y) 2x2x1 slice orientations in scatter_table."""
+    from jax._src.pallas.mosaic import tpu_info
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    # Verify (x, z) 2x2x1 orientation produces a valid table as well as (x, y).
+    xz_places = [(((c >> 1) & 1, 0, (c >> 2) & 1), c & 1) for c in range(8)]
+    tbl_xz = combine_scatter.scatter_table(xz_places)
+    assert tbl_xz.size == 8 * combine_scatter.TABLE_WIDTH
+    assert combine_scatter.supports(2048, 6144, cores=8)
+
+    devices = np.array(sorted(jax.devices("cpu"), key=lambda d: d.id)[:8])
+    mesh = Mesh(devices, (AXIS,))
+    table = jnp.asarray(combine_scatter.scatter_table(SHUFFLED_8))
+    info_7x = tpu_info.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(tpu_info, "get_tpu_info", lambda: info_7x)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info_7x)
+
+    def fn(slab, coeff, slab_row, rank):
+        return jax.shard_map(
+            lambda s, c, i, r: combine_scatter.combine_scatter(
+                s, c, i, r, table, axis=AXIS
+            ),
+            mesh=mesh,
+            in_specs=(P(AXIS), P(AXIS), P(AXIS), P(AXIS)),
+            out_specs=P(AXIS),
+            check_vma=False,
+        )(slab, coeff, slab_row, rank)
+
+    exp = jax.export.export(jax.jit(fn), platforms=("tpu",))(
+        jax.ShapeDtypeStruct((8 * 1024, 6144 // 128, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8 * 2048, 9), jnp.float32),
+        jax.ShapeDtypeStruct((8 * 2048, 9), jnp.int32),
+        jax.ShapeDtypeStruct((8,), jnp.int32),
+    )
+    assert "moe_combine_scatter_c8_t2048_k9_b32" in exp.mlir_module()
 
 
 if __name__ == "__main__":

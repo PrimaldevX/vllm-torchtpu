@@ -474,6 +474,18 @@ def test_tpu7x_mosaic_lowering_and_fp8_oproj_chain(worker16_results):
         assert not info["has_partition_id"], (key, info)
 
 
+def test_tpu7x_export_dcp16_single_pass_t192_t224(worker16_results):
+    """Single-pass TPU7x lowering at T=192,224 with max_single_pass_tokens=224."""
+    single_pass = worker16_results["single_pass_t192_t224"]
+    assert len(single_pass) == 2
+    for tokens in (192, 224):
+        info = single_pass[f"t{tokens}"]
+        assert info["ok"] and not info["has_c0of2"] and info["has_single_pass"], (
+            tokens,
+            info,
+        )
+
+
 @pytest.mark.multichip
 @pytest.mark.parametrize("mode", ["pairs", "flat"])
 @pytest.mark.parametrize("tokens", TOKEN_BUCKETS)
@@ -974,6 +986,44 @@ def _worker16_main():
             "has_partition_id": "partition_id" in asm_v or "partition-id" in asm_v,
         }
 
+    # Verify DCP16 single-pass lowering at T=192, 224 with max_single_pass_tokens=224.
+    single_pass_t192_t224 = {}
+    for tokens in (192, 224):
+
+        def fn_sp(p, ls, lv, r):
+            return jax.shard_map(
+                lambda a, b, c, rk: comb.dcp_online_lse_combine(
+                    a,
+                    b,
+                    num_cores=16,
+                    axis="dcp",
+                    mode="pairs",
+                    rank=rk,
+                    live_tokens=c,
+                    out_vmem=False,
+                    max_single_pass_tokens=224,
+                ),
+                mesh=mesh16,
+                in_specs=(P("dcp"), P("dcp"), P(), P("dcp")),
+                out_specs=P("dcp"),
+                check_vma=False,
+            )(p, ls, lv, r)
+
+        mlir_sp = jax.export.export(jax.jit(fn_sp), platforms=["tpu"])(
+            S((16 * tokens, heads16, 256), jnp.bfloat16, sharding=sh16),
+            S((16 * tokens, heads16), jnp.float32, sharding=sh16),
+            S((1,), jnp.int32, sharding=sh16_rep),
+            S((16,), jnp.int32, sharding=sh16),
+        ).mlir_module()
+        single_pass_t192_t224[f"t{tokens}"] = {
+            "ok": "@tpu_custom_call" in mlir_sp,
+            "has_c0of2": "_c0of2" in mlir_sp,
+            "has_single_pass": (
+                f"dcp_online_lse_combine_pairs_n16_t{tokens}_h64_d256_live"
+                in mlir_sp
+            ),
+        }
+
     print(
         "RESULT "
         + json.dumps(
@@ -982,6 +1032,7 @@ def _worker16_main():
                 "wrong_rank": {"matches_ref": wrong_matches},
                 "lowered": lowered,
                 "chained": chained,
+                "single_pass_t192_t224": single_pass_t192_t224,
             }
         ),
         flush=True,

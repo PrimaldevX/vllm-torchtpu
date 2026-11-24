@@ -800,6 +800,7 @@ def _dcp_online_lse_combine_single(
     else:
         chips = num_cores // 2
         direct_head_slice = local % 8 == 0
+        chip_head_slice = not direct_head_slice and (2 * local) % 8 == 0
 
         def pairs_kernel(*refs):
             refs_list = list(refs)
@@ -904,6 +905,29 @@ def _dcp_online_lse_combine_single(
                         mate_prt, jnp.int16
                     )
                     launch_mate(s, to)
+            elif chip_head_slice:
+                # 2 * local is 8-sublane aligned (e.g. 64 heads over 16 cores ->
+                # local=4, 8 heads per chip): slice one chip's head pair at a
+                # time in rotated chip order and launch each intra-chip DMA
+                # immediately without a full-tensor [T, H, D] VMEM relayout.
+                for s in range(chips):
+                    to = lax.rem(chip + 1 + s, chips)
+                    h_chip = pl.multiple_of(2 * to * local, 8)
+                    pair_prt = pltpu.einshape(
+                        "t(ql)d->q(tl)d",
+                        part_ref[:, pl.ds(h_chip, 2 * local), :],
+                        q=2,
+                        l=local,
+                    )
+                    b_even = pltpu.bitcast(pair_prt[0], jnp.int16)
+                    b_odd = pltpu.bitcast(pair_prt[1], jnp.int16)
+                    mate_send[to, pl.ds(HEADER_ROWS, part_rows), :] = jnp.where(
+                        parity == 0, b_odd, b_even
+                    )
+                    launch_mate(s, to)
+                    own_half[to, pl.ds(HEADER_ROWS, part_rows), :] = jnp.where(
+                        parity == 0, b_even, b_odd
+                    )
             else:
                 p_qctld = pltpu.einshape(
                     "t(cql)d->qc(tl)d", part_ref[...], c=chips, q=2, l=local

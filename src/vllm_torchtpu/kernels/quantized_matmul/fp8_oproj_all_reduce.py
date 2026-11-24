@@ -48,9 +48,9 @@ LANES = 128
 MAX_M = 16
 # The largest block any caller may allow by default (VMEM: the 6 MB weight ring
 # plus receive slots, W_UV and the output fit through 96 rows on 16 cores and
-# through EXTENDED_LIMIT_M = 128 rows when explicitly opted in).
+# through EXTENDED_LIMIT_M = 256 rows when explicitly opted in).
 LIMIT_M = 96
-EXTENDED_LIMIT_M = 128
+EXTENDED_LIMIT_M = 256
 # (k, n) -> (tile, nbuf): fp8_skinny's measured row-parallel rings.
 TUNED = {
     (1024, 6144): (2048, 3),  # o_proj (TP16)

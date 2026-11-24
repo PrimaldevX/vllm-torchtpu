@@ -111,7 +111,7 @@ def max_rows() -> int:
 
 
 def fused_limit_m() -> int:
-    """The fused o_proj + all-reduce hard limit: 96 by default, 128 when opted in."""
+    """The fused o_proj + all-reduce hard limit: 96 by default, 256 when opted in."""
     if envs.TPU_FUSED_OPROJ_AR_ABOVE_96:
         return fp8_oproj_all_reduce.EXTENDED_LIMIT_M
     return fp8_oproj_all_reduce.LIMIT_M

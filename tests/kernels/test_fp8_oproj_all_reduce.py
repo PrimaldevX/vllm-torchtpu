@@ -75,10 +75,14 @@ def test_supports_raised_row_cap(m, max_m, ok):
 
 
 def test_supports_extended_limit_m():
+    assert k.EXTENDED_LIMIT_M == 256
     assert k.supports(128, 2048, 6144, 8, max_m=128, limit_m=k.EXTENDED_LIMIT_M)
     assert k.supports_uv(
         128, 8, 512, 2048, 6144, 8, max_m=128, limit_m=k.EXTENDED_LIMIT_M
     )
+    assert k.supports(224, 1024, 6144, 16, max_m=224, limit_m=k.EXTENDED_LIMIT_M)
+    assert k.supports(256, 1024, 6144, 16, max_m=256, limit_m=k.EXTENDED_LIMIT_M)
+    assert not k.supports(257, 1024, 6144, 16, max_m=257, limit_m=k.EXTENDED_LIMIT_M)
 
 
 def test_owner_waves_cover_every_owner_once_after_its_last_column():
@@ -179,6 +183,11 @@ def test_tp8_oproj_and_scaled_uv_are_bit_for_bit_and_race_free(on_16_devices, m)
         got_down = on_16_devices["tp8_down_16"]
         assert got_down["equal"] and not got_down["races"], got_down
     assert on_16_devices["tpu7x_export_ok"]
+
+
+def test_tpu7x_export_tp16_up_to_m256(on_16_devices):
+    """TPU7x export verification for TP16 o_proj (1024, 6144) through m=256."""
+    assert on_16_devices["tpu7x_export_tp16_m256_ok"]
 
 
 def _worker():
@@ -379,6 +388,40 @@ def _worker():
         )
         assert "custom_call" in exported.mlir_module()
     result["tpu7x_export_ok"] = True
+
+    sh16 = NamedSharding(mesh16, P(AXIS))
+    m224_seen = False
+    for m_exp in (192, 224, 256):
+        fn_tp16 = jax.jit(
+            jax.shard_map(
+                lambda x, w, s, r, _m=m_exp: k.fp8_matmul_all_reduce(
+                    x,
+                    w,
+                    s,
+                    r,
+                    num_cores=N,
+                    axis=AXIS,
+                    waves=True,
+                    max_m=256,
+                    limit_m=k.EXTENDED_LIMIT_M,
+                ),
+                mesh=mesh16,
+                in_specs=(P(AXIS),) * 4,
+                out_specs=P(AXIS),
+                check_vma=False,
+            )
+        )
+        exported_tp16 = jax.export.export(fn_tp16, platforms=["tpu"])(
+            S((N * m_exp, K), jnp.bfloat16, sharding=sh16),
+            S((N * K, N_OUT), F8, sharding=sh16),
+            S((N * N_OUT,), jnp.float32, sharding=sh16),
+            S((N,), jnp.int32, sharding=sh16),
+        )
+        mlir = exported_tp16.mlir_module()
+        assert "@tpu_custom_call" in mlir and f"fp8_oproj_all_reduce_w_m{m_exp}_k1024_n6144" in mlir
+        if m_exp == 224:
+            m224_seen = True
+    result["tpu7x_export_tp16_m256_ok"] = m224_seen
     print("RESULT " + json.dumps(result), flush=True)
 
 

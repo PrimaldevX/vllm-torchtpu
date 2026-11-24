@@ -3143,7 +3143,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # slice back to each DP replica's tokens. Default off.
     "TPU_MOE_TP_DECODE_NVFP4_DP": env_bool("TPU_MOE_TP_DECODE_NVFP4_DP", default=False),
     # With TPU_FUSED_OPROJ_AR: lift the 96-row hard cap on fp8_oproj_all_reduce /
-    # fp8_uv_oproj_all_reduce to 128 rows when TPU_FUSED_OPROJ_AR_MAX_ROWS > 96.
+    # fp8_uv_oproj_all_reduce to 256 rows when TPU_FUSED_OPROJ_AR_MAX_ROWS > 96.
     "TPU_FUSED_OPROJ_AR_ABOVE_96": env_bool(
         "TPU_FUSED_OPROJ_AR_ABOVE_96", default=False
     ),

@@ -206,11 +206,11 @@ def chunks_supports(
     return tokens >= chunk_tokens and tokens % chunk_tokens == 0
 
 
-def _head_pair(obuf, b, g, rows, latent, interpret):
+def _head_pair(obuf, b, g, rows, latent, interpret, *, out_bf16=False):
     """Heads g and g + 1 (g even) of the o group in obuf[b], [rows, latent]
-    f32 each. The bf16 copy packs heads g and g + 1 of a token into one 32-bit
-    word, so one strided load of words reads both, and their halves are the
-    two heads' values exactly."""
+    f32 (or bf16 when `out_bf16`) each. The bf16 copy packs heads g and g + 1
+    of a token into one 32-bit word, so one strided load of words reads both,
+    and their halves are the two heads' values exactly."""
     RH = obuf.shape[2]
     low, high = [], []
     for t in range(latent // LANES):
@@ -222,8 +222,13 @@ def _head_pair(obuf, b, g, rows, latent, interpret):
             # pltpu.bitcast's semantics on the loaded tile.
             tile = obuf[b, t, pl.ds(0, rows)].reshape(rows * HEAD_GROUP, LANES)
             w32 = pltpu.bitcast(tile, jnp.uint32)[g // 2 :: HEAD_GROUP // 2]
-        low.append(lax.bitcast_convert_type(w32 << 16, jnp.float32))
-        high.append(lax.bitcast_convert_type(w32 & jnp.uint32(0xFFFF0000), jnp.float32))
+        lo = lax.bitcast_convert_type(w32 << 16, jnp.float32)
+        hi = lax.bitcast_convert_type(w32 & jnp.uint32(0xFFFF0000), jnp.float32)
+        if out_bf16 and interpret is None:
+            lo = lo.astype(jnp.bfloat16)
+            hi = hi.astype(jnp.bfloat16)
+        low.append(lo)
+        high.append(hi)
     return jnp.concatenate(low, axis=1), jnp.concatenate(high, axis=1)
 
 
@@ -240,6 +245,7 @@ def lse_matmul_reduce_scatter_chunks(
     chunk_tokens=CHUNK_TOKENS,
     interpret=None,
     name=None,
+    native_fp8_w=False,
 ):
     """The softmax merge over the cores of this core's V-space partials, as
     a reduce-scatter that merges log-sum-exps over a 16-core (2x2x2) or 8-core
@@ -295,6 +301,9 @@ def lse_matmul_reduce_scatter_chunks(
     RS = max(sizes)
     RH = max(per_head)
     scaled = w_scale is not None
+    use_native_fp8 = bool(
+        native_fp8_w and w.dtype == jnp.float8_e4m3fn and interpret is None
+    )
     groups = [(j, q) for j in range(nsub) for q in range(H // HEAD_GROUP)]
     # Group n of every chunk uses o buffer n mod obufs, so the rotation runs
     # on across chunks.
@@ -440,12 +449,25 @@ def lse_matmul_reduce_scatter_chunks(
                 for h in range(0, hb, 2):
                     g = blk * hb + h
                     for k, x in enumerate(
-                        _head_pair(obuf, n % obufs, g, rows, C, interpret)
+                        _head_pair(
+                            obuf,
+                            n % obufs,
+                            g,
+                            rows,
+                            C,
+                            interpret,
+                            out_bf16=use_native_fp8,
+                        )
                     ):
                         head = q * HEAD_GROUP + g + k
+                        w_h = (
+                            wbuf[head]
+                            if use_native_fp8
+                            else wbuf[head].astype(jnp.bfloat16)
+                        )
                         y = lax.dot_general(
-                            x.astype(jnp.bfloat16),
-                            wbuf[head].astype(jnp.bfloat16),
+                            x if use_native_fp8 else x.astype(jnp.bfloat16),
+                            w_h,
                             (((1,), (0,)), ((), ())),
                             preferred_element_type=jnp.float32,
                         )
@@ -640,6 +662,11 @@ def lse_matmul_reduce_scatter_chunks(
     lses = jax.vmap(lambda x: head_lse_tiles(x, hb, cores=cores))(
         lse.astype(jnp.float32).reshape(chunks, chunk_tokens, H)
     ).reshape(chunks * ltiles, LSE_ROWS, LANES)
+    default_name = (
+        f"lse_matmul_reduce_scatter_chunks_n{cores}_t{tokens}"
+        f"_c{chunk_tokens}_h{H}_c{C}_v{V}"
+        + ("-wfp8" if native_fp8_w and w.dtype == jnp.float8_e4m3fn else "")
+    )
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((hb, tokens, V), jnp.bfloat16),
@@ -667,8 +694,7 @@ def lse_matmul_reduce_scatter_chunks(
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=min(max(32 << 20, need + (8 << 20)), VMEM_CAP),
         ),
-        name=name
-        or f"lse_matmul_reduce_scatter_chunks_n{cores}_t{tokens}_c{chunk_tokens}_h{H}_c{C}_v{V}",
+        name=name or default_name,
         **kw,
     )(
         rank.reshape(1).astype(jnp.int32),

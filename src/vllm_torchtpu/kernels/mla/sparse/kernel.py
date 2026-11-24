@@ -1840,6 +1840,7 @@ def _attention_kernel(
     recv_in: bool = False,
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
+    turboquant_fuse_qk: bool = False,
 ):
     rope_scale = k_scale
     _, nope_tokens_per_row = _nope_words_and_packing(
@@ -3682,6 +3683,7 @@ def _attention_kernel(
                     rows=rows,
                     store_out=store_out,
                     load_q_pe=load_q_pe_128 if split_q else None,
+                    fuse_qk=True if turboquant_fuse_qk else None,
                 )
                 return
             if "pair" in levers:
@@ -4041,6 +4043,7 @@ def prepare_outputs(
         "out_pieces_order",
         "turboquant",
         "turboquant_pipeline",
+        "turboquant_fuse_qk",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -4107,6 +4110,7 @@ def sparse_ragged_paged_attention(
     out_pieces_order: str = "barrier",
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
+    turboquant_fuse_qk: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -4884,6 +4888,7 @@ def sparse_ragged_paged_attention(
             gather_window_cache=window_cache,
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
+            turboquant_fuse_qk=turboquant and turboquant_fuse_qk,
             **extra,
         )
 
@@ -5106,6 +5111,7 @@ def sparse_attention_chunk(
     order_dep: jax.Array | None = None,
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
+    turboquant_fuse_qk: bool = False,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -5513,6 +5519,7 @@ def sparse_attention_chunk(
             recv_in=send_recv_in is not None,
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
+            turboquant_fuse_qk=turboquant and turboquant_fuse_qk,
         )
         if live_views is None and row_levers and row_widths and capped_windows:
             # Decode body levers on the row-widths body.
@@ -5541,6 +5548,8 @@ def sparse_attention_chunk(
             scope_name += "-ov"
         if turboquant:
             scope_name += "-tqp" if turboquant_pipeline else "-tq"
+            if turboquant_fuse_qk:
+                scope_name += "-fqk"
         num_prefetch = len(scalar_prefetches)
         # Merge pieces: q is read-only; the lse input (and the carried piece
         # output, the operand after it) alias the two outputs.

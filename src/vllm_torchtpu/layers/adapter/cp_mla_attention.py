@@ -488,6 +488,7 @@ def _build_lse_reduce_scatter(world: int, mesh, places, scaled: bool):
             jnp.asarray(table),
             axis=DCP_AXIS_NAME,
             other_ids=other_ids,
+            native_fp8_w=envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT,
         )
 
     sharded = jax.shard_map(

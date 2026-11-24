@@ -1057,6 +1057,13 @@ def sparse_mla_attention(
                 and topk_idx.shape[0] > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
                 else {}
             ),
+            **(
+                {"turboquant_fuse_qk": True}
+                if use_tq
+                and envs.TPU_SPARSE_MLA_TQ_FUSE_QK
+                and topk_idx.shape[0] > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+                else {}
+            ),
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
@@ -1789,6 +1796,9 @@ def sparse_mla_attention_dcp(
             # TPU_SPARSE_MLA_TQ_PIPELINE: prefill / mixed buckets only.
             turboquant_pipeline=bool(
                 use_tq and envs.TPU_SPARSE_MLA_TQ_PIPELINE and not decode_bucket
+            ),
+            turboquant_fuse_qk=bool(
+                use_tq and envs.TPU_SPARSE_MLA_TQ_FUSE_QK and not decode_bucket
             ),
             **chunk_kwargs,
             **split_kwargs,

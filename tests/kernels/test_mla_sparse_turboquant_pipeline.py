@@ -106,6 +106,7 @@ def _run_body(
     pace: bool | None = None,
     dcp_mask: bool = False,
     race_check: bool = True,
+    fuse_qk: bool | None = None,
 ):
     """Runs `run_tq_batch` / `run_tq_batch_pipelined` over the batch in one
     interpreted grid step; returns (out [B, H, o_dim], lse [B, H, 1])."""
@@ -131,6 +132,8 @@ def _run_body(
             sparse_tq.run_tq_batch_pipelined if pipelined else sparse_tq.run_tq_batch
         )
         kw = dict(pace=pace) if pipelined else {}
+        if fuse_qk is not None:
+            kw["fuse_qk"] = fuse_qk
         fn(
             batch_size=batch,
             batch_start_seq_idx=0,
@@ -425,3 +428,81 @@ def test_env_flag_default_and_decode_gate(monkeypatch):
         ],
     )
     assert "envs.TPU_SPARSE_MLA_TQ_PIPELINE and not decode_bucket" in src
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+@pytest.mark.parametrize("split_q", [True, False])
+def test_fuse_qk_matches_unfused_loop(pipelined, split_q):
+    """Fused K=512 QK matmul (`fuse_qk=True`) matches the unfused `fuse_qk=False`
+    reference in both `run_tq_batch` and `run_tq_batch_pipelined`."""
+    p = _make_inputs(rows=256, batch=4, seed=42)
+    ref_out, ref_lse = _run_body(
+        p,
+        pipelined=False,
+        bkv_sz=256,
+        rows=256,
+        split_q=split_q,
+        rope_scale=1.0,
+        fuse_qk=False,
+        race_check=False,
+    )
+    got_out, got_lse = _run_body(
+        p,
+        pipelined=pipelined,
+        bkv_sz=256,
+        rows=256,
+        split_q=split_q,
+        rope_scale=1.0,
+        fuse_qk=True,
+        race_check=True,
+    )
+    got_out_f = np.asarray(got_out, np.float32)
+    ref_out_f = np.asarray(ref_out, np.float32)
+    got_lse_f = np.asarray(got_lse, np.float32)
+    ref_lse_f = np.asarray(ref_lse, np.float32)
+
+    np.testing.assert_allclose(got_out_f, ref_out_f, atol=2e-2, rtol=2e-2)
+    np.testing.assert_allclose(got_lse_f[1:], ref_lse_f[1:], atol=2e-2, rtol=2e-2)
+    cos = np.sum(got_out_f[1:] * ref_out_f[1:], -1) / (
+        np.linalg.norm(got_out_f[1:], axis=-1)
+        * np.linalg.norm(ref_out_f[1:], axis=-1)
+    )
+    assert cos.min() > 0.9999
+
+
+def test_fuse_qk_flag_plumbing_and_env_gate(monkeypatch):
+    """`TPU_SPARSE_MLA_TQ_FUSE_QK` defaults off, gates decode off, and plumbs
+    `turboquant_fuse_qk` and the `-fqk` scope suffix through the sparse MLA kernel."""
+    import inspect
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
+
+    monkeypatch.delenv("TPU_SPARSE_MLA_TQ_FUSE_QK", raising=False)
+    assert envs.TPU_SPARSE_MLA_TQ_FUSE_QK is False
+    monkeypatch.setenv("TPU_SPARSE_MLA_TQ_FUSE_QK", "1")
+    assert envs.TPU_SPARSE_MLA_TQ_FUSE_QK is True
+
+    sig = inspect.signature(sparse_kernel.sparse_ragged_paged_attention)
+    assert sig.parameters["turboquant_fuse_qk"].default is False
+    assert (
+        inspect.signature(sparse_kernel.sparse_attention_chunk)
+        .parameters["turboquant_fuse_qk"]
+        .default
+        is False
+    )
+    assert (
+        inspect.signature(sparse_kernel._attention_kernel)
+        .parameters["turboquant_fuse_qk"]
+        .default
+        is False
+    )
+    assert "-fqk" in inspect.getsource(sparse_kernel.sparse_attention_chunk)
+    assert "fuse_qk=" in inspect.getsource(sparse_kernel._attention_kernel)
+    assert (
+        "envs.TPU_SPARSE_MLA_TQ_FUSE_QK and not decode_bucket"
+        in inspect.getsource(attention_interface.sparse_mla_attention_dcp)
+    )
+    assert "envs.TPU_SPARSE_MLA_TQ_FUSE_QK" in inspect.getsource(
+        attention_interface.sparse_mla_attention
+    )

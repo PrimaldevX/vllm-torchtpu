@@ -269,6 +269,7 @@ def tq_split_entry(
     q_dtype: jnp.dtype,
     o_dim: int,
     slice_sz: int | None = None,
+    fuse_qk: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """TurboQuant attention for one query token without K/V concats.
 
@@ -278,7 +279,13 @@ def tq_split_entry(
     """
     kv = tq_load_kv(bkv_nope_ref, bkv_rope_ref, bkv_sz=bkv_sz, slice_sz=slice_sz)
     pb, l_sum, m = tq_scores_softmax(
-        q_nope, q_pe_128, kv, kv_len, rope_scale=rope_scale, sm_scale=sm_scale
+        q_nope,
+        q_pe_128,
+        kv,
+        kv_len,
+        rope_scale=rope_scale,
+        sm_scale=sm_scale,
+        fuse_qk=fuse_qk,
     )
     return tq_pv(pb, kv, l_sum, q_dtype=q_dtype, o_dim=o_dim), l_sum, m
 
@@ -333,8 +340,11 @@ def run_tq_batch(
     rows: int | None = None,
     store_out: Callable[[jax.Array, jax.Array, jax.Array], None] | None = None,
     load_q_pe: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
+    fuse_qk: bool | None = None,
 ) -> None:
     """Runs `tq_split_entry` across `batch_size` query tokens with bounded unroll."""
+    if fuse_qk is None:
+        fuse_qk = TQ_PIPELINE_FUSE_QK
 
     def tq_entry(batch_idx, carry):
         kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
@@ -359,6 +369,7 @@ def run_tq_batch(
             q_dtype=q_dtype,
             o_dim=o_dim,
             slice_sz=rows,
+            fuse_qk=fuse_qk,
         )
         if store_out is not None:
             store_out(bo_sem_idx, batch_idx, out)

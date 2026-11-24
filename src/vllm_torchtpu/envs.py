@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_LSE_ROW_PAIRS: bool = False
     TPU_DCP_MERGE_LSE_RS: bool = False
     TPU_DCP_MERGE_LSE_RS_MAX_TOKENS: int = 2048
+    TPU_LSE_RS_NATIVE_FP8_WEIGHT: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS: int = 512
     TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED: bool = False
@@ -277,6 +278,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS: int = 128
     TPU_SPARSE_MLA_TQ_PIPELINE: bool = False
+    TPU_SPARSE_MLA_TQ_FUSE_QK: bool = False
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
@@ -1031,6 +1033,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MERGE_LSE_RS_MAX_TOKENS": env_nonnegative_int(
         "TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", 2048
     ),
+    # With TPU_DCP_MERGE_LSE_RS: multiply bf16 partials directly against fp8_e4m3fn
+    # W_UV on MXU instead of casting W_UV to bf16 inside every chunk iteration.
+    "TPU_LSE_RS_NATIVE_FP8_WEIGHT": env_bool(
+        "TPU_LSE_RS_NATIVE_FP8_WEIGHT", default=False
+    ),
     # Where W_UV is replicated over the DCP group (TPU_DCP_MLA_UV_BEFORE_MERGE),
     # replicate o_proj too, so the backbone buckets that apply W_UV before the
     # merge (TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS) and would reduce-scatter
@@ -1292,6 +1299,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every iteration. Bit-identical outputs and log-sum-exps. Decode buckets
     # keep the loop.
     "TPU_SPARSE_MLA_TQ_PIPELINE": env_bool("TPU_SPARSE_MLA_TQ_PIPELINE", default=False),
+    # Fuse the two nibble-plane QK matmuls into one K=512 matmul per token on
+    # TurboQuant prefill/mixed buckets instead of two K=256 matmuls + VPU add.
+    "TPU_SPARSE_MLA_TQ_FUSE_QK": env_bool("TPU_SPARSE_MLA_TQ_FUSE_QK", default=False),
     # Prefill buckets on the live-group fused prep (TPU_DCP_MLA_MIXED_FUSED_PREP):
     # each chunk's SparseCore gather copies the request's newest 4096 cache rows
     # into Spmem once and serves every 16-key stream that lies there from that

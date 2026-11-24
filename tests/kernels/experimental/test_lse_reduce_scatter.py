@@ -393,3 +393,125 @@ def test_refuses_o_parts_that_are_not_bf16(dtype):
             jnp.zeros((rotated_collectives.CORES,), jnp.int32),
             axis="dcp",
         )
+
+
+def test_native_fp8_w_tpu7x_export_and_env_wiring(monkeypatch):
+    """TPU_LSE_RS_NATIVE_FP8_WEIGHT defaults off, enables the `-wfp8` kernel
+    under TPU7x export, and keeps CPU interpret bitwise-aligned."""
+    import inspect
+    from unittest import mock
+
+    import jax.export
+    from jax._src.pallas.mosaic import tpu_info
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import cp_mla_attention
+
+    monkeypatch.delenv("TPU_LSE_RS_NATIVE_FP8_WEIGHT", raising=False)
+    assert envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT is False
+    monkeypatch.setenv("TPU_LSE_RS_NATIVE_FP8_WEIGHT", "1")
+    assert envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT is True
+    assert (
+        "native_fp8_w=envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT"
+        in inspect.getsource(cp_mla_attention._build_lse_reduce_scatter)
+    )
+
+    if jax.device_count() != RANKS:
+        pytest.skip("requires 16 devices; CPU virtual devices are sufficient")
+
+    cores = [
+        ((x, y, z), k)
+        for x in range(2)
+        for y in range(2)
+        for z in range(2)
+        for k in range(2)
+    ]
+    table = jnp.asarray(rotated_collectives.peer_table(cores, "reduce_scatter"))
+    mesh = Mesh(np.asarray(jax.devices()[:RANKS]).reshape(1, RANKS), ("lane", "dcp"))
+    spec = P("dcp")
+
+    # CPU interpret keeps the bf16 cast fallback and matches native_fp8_w=False bitwise.
+    t_small, c_small = 256, 128
+    rng = np.random.default_rng(7)
+    o = jnp.asarray(rng.standard_normal((RANKS, t_small, H, c_small)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((H, c_small, V)) * 0.1, jnp.float8_e4m3fn)
+    scale = jnp.asarray(rng.random((H, V)) + 0.5, jnp.float32)
+    lse = jnp.asarray(
+        (rng.standard_normal((RANKS, t_small, H)) * 3 + 20).astype(np.float32)
+    )
+    rank = jnp.arange(RANKS, dtype=jnp.int32).reshape(RANKS, 1)
+
+    def run_interpret(native_fp8_w: bool) -> np.ndarray:
+        def body(o_, w_, s_, lse_, r_):
+            return lrs.lse_matmul_reduce_scatter_chunks(
+                (o_[0],) * O_PARTS,
+                w_,
+                s_,
+                lse_[0],
+                r_[0],
+                table,
+                axis="dcp",
+                other_ids={"lane": 0},
+                chunk_tokens=t_small,
+                interpret=pltpu.InterpretParams(detect_races=False),
+                native_fp8_w=native_fp8_w,
+            )[None]
+
+        fn = jax.jit(
+            jax.shard_map(
+                body,
+                mesh=mesh,
+                in_specs=(spec, P(), P(), spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        return np.asarray(fn(o, w, scale, lse, rank))
+
+    assert np.array_equal(run_interpret(True), run_interpret(False))
+
+    # Under TPU_7X export (`interpret=None`), `native_fp8_w=True` emits the `-wfp8` custom call.
+    info_7x = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1)
+
+    def export_mlir(native_fp8_w: bool) -> str:
+        def fn(o_, w_, s_, lse_, r_):
+            def body(o_part, w_p, s_p, lse_p, r_p):
+                return lrs.lse_matmul_reduce_scatter_chunks(
+                    (o_part[0],) * O_PARTS,
+                    w_p,
+                    s_p,
+                    lse_p[0],
+                    r_p[0],
+                    table,
+                    axis="dcp",
+                    other_ids={"lane": 0},
+                    chunk_tokens=256,
+                    native_fp8_w=native_fp8_w,
+                )[None]
+
+            return jax.shard_map(
+                body,
+                mesh=mesh,
+                in_specs=(spec, P(), P(), spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )(o_, w_, s_, lse_, r_)
+
+        with (
+            mock.patch.object(tpu_info, "get_tpu_info", return_value=info_7x),
+            mock.patch.object(pltpu, "get_tpu_info", return_value=info_7x),
+        ):
+            exp = jax.export.export(jax.jit(fn), platforms=("tpu",))(
+                jax.ShapeDtypeStruct((RANKS, 2048, H, 512), jnp.bfloat16),
+                jax.ShapeDtypeStruct((H, 512, V), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((H, V), jnp.float32),
+                jax.ShapeDtypeStruct((RANKS, 4096, H), jnp.float32),
+                jax.ShapeDtypeStruct((RANKS, 1), jnp.int32),
+            )
+        return exp.mlir_module()
+
+    mlir_wfp8 = export_mlir(True)
+    assert "-wfp8" in mlir_wfp8 and "@tpu_custom_call" in mlir_wfp8
+    mlir_bf16 = export_mlir(False)
+    assert "-wfp8" not in mlir_bf16 and "@tpu_custom_call" in mlir_bf16
+

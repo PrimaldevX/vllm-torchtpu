@@ -405,6 +405,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_LATENT_NORMS_LOCAL: bool = False
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
+    TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
@@ -3035,6 +3036,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # latent so the intermediate bf16 q tensor stays in VMEM per 8-head group
     # instead of round-tripping through HBM. Bit-identical.
     "TPU_PREFILL_FUSED_QB_ABSORB": env_bool("TPU_PREFILL_FUSED_QB_ABSORB"),
+    # With TPU_PREFILL_FUSED_QB_ABSORB on sparse DCP MLA layers with query
+    # replication (non-TurboQuant KV cache): emit flat 2D absorbed q_nope
+    # ([T, H * kv_lora_rank]) and 128-lane q_pe ([T, H * 128]) directly from
+    # fused_qb_absorb (512-row tiles, no in-kernel 3D einshape) and stage them
+    # per 16-token step inside sparse_ragged_paged_attention with zero HBM
+    # 2D->3D relayout copies. Bit-identical.
+    "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q": env_bool(
+        "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", default=False
+    ),
     # With TPU_FUSED_NORM_QKVA on standalone (e.g. skip_topk) decode/mixed
     # backbone buckets > bucket_gate_edge(m) when > 0: fuse prequantized
     # q_b_proj and absorb_q_head into one Pallas kernel instead of writing q to

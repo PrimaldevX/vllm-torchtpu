@@ -218,6 +218,22 @@ def sparse_flat_q_enabled(layer: Any) -> bool:
     return True
 
 
+def fused_qb_flat_q_enabled(layer: Any) -> bool:
+    """Whether TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q applies to ``layer``."""
+    if not envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q:
+        return False
+    cache_dtype = getattr(layer, "kv_cache_dtype", None)
+    if turboquant.is_turboquant_kv_cache_dtype(cache_dtype):
+        logger.warning_once(
+            "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q is ignored on the TurboQuant "
+            "KV cache (kv_cache_dtype=%s): its sparse MLA kernel takes the "
+            "per-head 3-D q.",
+            cache_dtype,
+        )
+        return False
+    return True
+
+
 def _keep_input_fn(a: jax.Array, b: jax.Array) -> jax.Array:
     del b
     return a
@@ -2894,8 +2910,13 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             kv_cache_nope, kv_cache_rope, ql_nope, *rest, **kwargs
         ):
             del rest, kwargs
+            tokens = ql_nope.shape[0]
+            if ql_nope.ndim == 2:
+                vdim = layer.kv_lora_rank
+                heads = ql_nope.shape[1] // vdim
+            else:
+                _, heads, vdim = ql_nope.shape
             if fused_merge:
-                tokens, heads, vdim = ql_nope.shape
                 return (
                     torch.empty_like(kv_cache_nope),
                     torch.empty_like(kv_cache_rope),
@@ -2904,7 +2925,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     ),
                 )
             if fused_exchange:
-                tokens, heads, vdim = ql_nope.shape
                 rows = tokens * (heads // dcp_size)
                 return (
                     torch.empty_like(kv_cache_nope),
@@ -2913,7 +2933,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     ql_nope.new_empty((dcp_size, rows), dtype=torch.float32),
                 )
             if send_layout:
-                tokens, heads, vdim = ql_nope.shape
                 return (
                     torch.empty_like(kv_cache_nope),
                     torch.empty_like(kv_cache_rope),
@@ -2930,9 +2949,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             return (
                 torch.empty_like(kv_cache_nope),
                 torch.empty_like(kv_cache_rope),
-                torch.empty_like(ql_nope),
+                ql_nope.new_empty((tokens, heads, vdim)),
                 # LSE: one f32 per (token, head).
-                ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+                ql_nope.new_empty((tokens, heads), dtype=torch.float32),
             )
 
         sparse_mla_jax_op.register_fake(_fake_sparse_mla_dcp)
@@ -3058,6 +3077,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             envs.TPU_MLA_ABSORB_FULL_Q
             and not sparse_flat_q_enabled(layer)
             and q_nope.dim() == 2
+            and ql_nope_absorbed is None
         )
         if full_q and not (q_nope.device.type == "tpu" and w_uk_t_scale is None):
             q_pe = q_nope.view(q_nope.shape[0], attn_heads, -1)
@@ -3115,13 +3135,20 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 layer.kv_cache_quantized_dtype, k_pe, value=None, k_scale=k_scale
             )
 
-        ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
-        if (
-            q_pe.ndim == 2
+        keep_flat_q = (
+            topk_indices is not None
+            and self.dcp_size > 1
             and use_qrep
             and bool(q_rope_table)
             and envs.TPU_MLA_SPARSE_SPLIT_Q
-        ):
+            and not self._is_turboquant(layer)
+        )
+        ql_nope_flat = (
+            ql_nope
+            if (ql_nope.ndim == 2 and keep_flat_q)
+            else ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
+        )
+        if q_pe.ndim == 2 and keep_flat_q:
             q_pe_flat = q_pe
         else:
             pe_dim = (
@@ -3175,8 +3202,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     and not uv_first
                     and _cp_mla_attention.send_layout_applies(
                         ql_nope_dcp.shape[0],
-                        ql_nope_dcp.shape[1],
-                        ql_nope_dcp.shape[2],
+                        attn_heads,
+                        layer.kv_lora_rank,
                         ql_nope_dcp.dtype,
                         is_backbone,
                     )

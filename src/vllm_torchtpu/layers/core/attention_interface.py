@@ -1463,10 +1463,9 @@ def sparse_mla_attention_dcp(
     if send_layout and use_tq and not tq_prerotated:
         raise ValueError("send_layout with TurboQuant requires tq_prerotated=True")
 
-    replicated_3d = P(None, None, None)
     in_specs = (
-        replicated_3d,  # ql_nope
-        P(),  # q_pe: replicated 3D [T, H, *] or flat 2D [T, H * 256]
+        P(),  # ql_nope: replicated 3D [T, H, 512] or flat 2D [T, H * 512]
+        P(),  # q_pe: replicated 3D [T, H, *] or flat 2D [T, H * (128|256)]
         P(None, None),  # kv_c_normed
         P(None, None),  # k_pe
         P(dcp_axis_name),  # kv_cache_nope
@@ -1828,7 +1827,12 @@ def sparse_mla_attention_dcp(
         if fused_exchange:
             from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp
 
-            per = ql_nope.shape[1] // dcp_size
+            ql_heads = (
+                ql_nope.shape[1] // lkv_dim
+                if ql_nope.ndim == 2
+                else ql_nope.shape[1]
+            )
+            per = ql_heads // dcp_size
             block = sparse_mla_kernel.SEND_PAD_ROWS + num_tokens * per
             rows = 1 + query_start_loc_[-1:].astype(jnp.int32) * per
             if merge_here:
@@ -1882,7 +1886,7 @@ def sparse_mla_attention_dcp(
             assert owns is not None
             lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
-        output = output[..., : ql_nope.shape[-1]]
+        output = output[..., :lkv_dim]
         if tq_tables is not None and not tq_prerotated:
             output = _tq_rotate(output, tq_tables)
         return (kv_cache_nope, kv_cache_rope, output, lse)

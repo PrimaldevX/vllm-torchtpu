@@ -314,7 +314,13 @@ _FUSED_QB_LANES = 128
 
 
 def _fused_qb_vmem_bytes(
-    block_t: int, k_dim: int, head_dim: int, nope: int, rank: int
+    block_t: int,
+    k_dim: int,
+    head_dim: int,
+    nope: int,
+    rank: int,
+    *,
+    flat_out: bool = False,
 ) -> int:
     """Estimated double-buffered + live VMEM bytes for one `fused_qb_absorb` block."""
     grp = _FUSED_QB_HEAD_GROUP
@@ -325,12 +331,14 @@ def _fused_qb_vmem_bytes(
         + 2 * 8 * grp_cols * 4  # sqb_ref (f32, padded to 8 sublanes)
         + 2 * grp * nope * rank * 2  # wuk_ref (bf16)
     )
+    out_mult = 2 if flat_out else 3
     per_tok = (
         2 * k_dim  # qq_ref (fp8)
         + 2 * _FUSED_QB_LANES * 4  # qs_ref (f32)
         + grp_cols * (4 + 2)  # q_f32 + q_g
-        + 3 * grp * rank * 2  # double-buffered o_ref + stacked out_g
-        + 3 * grp * pe_lanes * 2  # double-buffered pe_ref + stacked pe_g
+        + out_mult * grp * rank * 2  # double-buffered o_ref (+ stacked out_g if 3D)
+        + out_mult * grp * pe_lanes * 2  # double-buffered pe_ref (+ stacked pe_g if 3D)
+        + (rank * 2 if flat_out else 0)  # single-head dot product temporary
     )
     return fixed + block_t * per_tok
 
@@ -342,13 +350,24 @@ def _fused_qb_block_t(
     nope: int,
     rank: int,
     vmem_limit: int,
+    *,
+    flat_out: bool = False,
 ) -> int:
-    """Block token height for `fused_qb_absorb`: 256 or 128 when evenly divisible
-    and VMEM fits, else `tokens` directly for smaller 16-aligned buckets."""
+    """Block token height for `fused_qb_absorb`: 512 (flat 2D), 256, or 128 when
+    evenly divisible and VMEM fits, else `tokens` directly for smaller buckets."""
+    if (
+        flat_out
+        and tokens >= 512
+        and tokens % 512 == 0
+        and _fused_qb_vmem_bytes(512, k_dim, head_dim, nope, rank, flat_out=True)
+        <= vmem_limit
+    ):
+        return 512
     if (
         tokens >= 256
         and tokens % 256 == 0
-        and _fused_qb_vmem_bytes(256, k_dim, head_dim, nope, rank) <= vmem_limit
+        and _fused_qb_vmem_bytes(256, k_dim, head_dim, nope, rank, flat_out=flat_out)
+        <= vmem_limit
     ):
         return 256
     if tokens >= _FUSED_QB_LANES and tokens % _FUSED_QB_LANES == 0:
@@ -364,6 +383,7 @@ def can_use_fused_qb_absorb(
     w_uk_t: jax.Array,
     *,
     min_tokens: int = MIN_TOKENS,
+    flat_out: bool = False,
 ) -> bool:
     """Whether `fused_qb_absorb` serves these shapes and dtypes."""
     if q_q.ndim != 2 or w_qb.ndim != 2 or s_qb.ndim != 1 or w_uk_t.ndim != 3:
@@ -399,14 +419,22 @@ def can_use_fused_qb_absorb(
     except ValueError:
         return False
     vmem_limit = info.vmem_capacity_bytes * 3 // 4
-    check_bt = _fused_qb_block_t(tokens, k_dim, head_dim, nope, rank, vmem_limit)
+    check_bt = _fused_qb_block_t(
+        tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out
+    )
     if check_bt < _FUSED_QB_LANES:
         check_bt = tokens
     elif (
-        _fused_qb_vmem_bytes(_FUSED_QB_LANES, k_dim, head_dim, nope, rank) > vmem_limit
+        _fused_qb_vmem_bytes(
+            _FUSED_QB_LANES, k_dim, head_dim, nope, rank, flat_out=flat_out
+        )
+        > vmem_limit
     ):
         return False
-    if _fused_qb_vmem_bytes(check_bt, k_dim, head_dim, nope, rank) > vmem_limit:
+    if (
+        _fused_qb_vmem_bytes(check_bt, k_dim, head_dim, nope, rank, flat_out=flat_out)
+        > vmem_limit
+    ):
         return False
     return info.num_cores == 1 and info.is_matmul_supported(
         jnp.float8_e4m3fn, jnp.float8_e4m3fn
@@ -419,24 +447,38 @@ def fused_qb_absorb(
     w_qb: jax.Array,
     s_qb: jax.Array,
     w_uk_t: jax.Array,
+    *,
+    flat_out: bool = False,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Fused `q_b_proj` + `absorb_q_head` in one Pallas kernel:
     `absorb_q_head(xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, bf16), w_uk_t)`
     with the intermediate `[T, H * head_dim]` bf16 tensor kept in VMEM per
-    8-head group instead of written to and re-read from HBM. Bit-identical."""
+    8-head group instead of written to and re-read from HBM. Bit-identical.
+
+    When `flat_out=True`, writes flat 2D outputs `([T, H * rank], [T, H * 128])`
+    directly in token-sublane order without in-kernel 3D `einshape("htd->thd")`
+    transposes, for direct consumption by flat-Q `sparse_ragged_paged_attention`.
+    """
     tokens, k_dim = q_q.shape
     heads, nope, rank = w_uk_t.shape
     head_dim = w_qb.shape[1] // heads
     grp = _FUSED_QB_HEAD_GROUP
     lanes = _FUSED_QB_LANES
     pe_lanes = HEAD_TAIL_LANES
-    vmem_limit = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
-    block_t = _fused_qb_block_t(tokens, k_dim, head_dim, nope, rank, vmem_limit)
+    vmem_limit = (
+        64 * 1024 * 1024
+        if interpret
+        else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+    )
+    block_t = _fused_qb_block_t(
+        tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out
+    )
     q_s_b = jnp.broadcast_to(q_scale.reshape(tokens, 1), (tokens, lanes))
     s_qb_2d = s_qb.reshape(1, heads * head_dim)
     bf16, f32 = jnp.bfloat16, jnp.float32
 
-    def _kern(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref):
+    def _kern_3d(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref):
         qs = qs_ref[:, 0:1]
         q_f32 = jnp.dot(qq_ref[...], wqb_ref[...], preferred_element_type=f32)
         q_g = (q_f32 * qs * sqb_ref[...]).astype(bf16)
@@ -455,9 +497,46 @@ def fused_qb_absorb(
         ]
         pe_ref[...] = pltpu.einshape("htd->thd", jnp.stack(pe_g))
 
+    def _kern_flat(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref):
+        qs = qs_ref[:, 0:1]
+        q_f32 = jnp.dot(qq_ref[...], wqb_ref[...], preferred_element_type=f32)
+        q_g = (q_f32 * qs * sqb_ref[...]).astype(bf16)
+        for h in range(grp):
+            o_ref[:, h * rank : (h + 1) * rank] = jnp.dot(
+                q_g[:, h * head_dim : h * head_dim + nope],
+                wuk_ref[h],
+                preferred_element_type=f32,
+            ).astype(bf16)
+            pe_ref[:, h * pe_lanes : (h + 1) * pe_lanes] = q_g[
+                :, (h + 1) * head_dim - pe_lanes : (h + 1) * head_dim
+            ]
+
     grp_cols = grp * head_dim
+    suffix = "_flat" if flat_out else ""
+    out_specs = (
+        [
+            pl.BlockSpec((block_t, grp * rank), lambda g, t: (t, g)),
+            pl.BlockSpec((block_t, grp * pe_lanes), lambda g, t: (t, g)),
+        ]
+        if flat_out
+        else [
+            pl.BlockSpec((block_t, grp, rank), lambda g, t: (t, g, 0)),
+            pl.BlockSpec((block_t, grp, pe_lanes), lambda g, t: (t, g, 0)),
+        ]
+    )
+    out_shape = (
+        [
+            jax.ShapeDtypeStruct((tokens, heads * rank), bf16),
+            jax.ShapeDtypeStruct((tokens, heads * pe_lanes), bf16),
+        ]
+        if flat_out
+        else [
+            jax.ShapeDtypeStruct((tokens, heads, rank), bf16),
+            jax.ShapeDtypeStruct((tokens, heads, pe_lanes), bf16),
+        ]
+    )
     return pl.pallas_call(
-        _kern,
+        _kern_flat if flat_out else _kern_3d,
         grid=(heads // grp, tokens // block_t),
         in_specs=[
             pl.BlockSpec((block_t, k_dim), lambda g, t: (t, 0)),
@@ -466,17 +545,16 @@ def fused_qb_absorb(
             pl.BlockSpec((1, grp_cols), lambda g, t: (0, g)),
             pl.BlockSpec((grp, nope, rank), lambda g, t: (g, 0, 0)),
         ],
-        out_specs=[
-            pl.BlockSpec((block_t, grp, rank), lambda g, t: (t, g, 0)),
-            pl.BlockSpec((block_t, grp, pe_lanes), lambda g, t: (t, g, 0)),
-        ],
-        out_shape=[
-            jax.ShapeDtypeStruct((tokens, heads, rank), bf16),
-            jax.ShapeDtypeStruct((tokens, heads, pe_lanes), bf16),
-        ],
+        out_specs=out_specs,
+        out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
-            vmem_limit_bytes=vmem_limit,
+            vmem_limit_bytes=None if interpret else vmem_limit,
         ),
-        name=f"fused_qb_absorb_t{tokens}_h{heads}",
+        **(
+            {"interpret": pltpu.InterpretParams(detect_races=True)}
+            if interpret
+            else {}
+        ),
+        name=f"fused_qb_absorb_t{tokens}_h{heads}{suffix}",
     )(q_q, q_s_b, w_qb, s_qb_2d, w_uk_t)

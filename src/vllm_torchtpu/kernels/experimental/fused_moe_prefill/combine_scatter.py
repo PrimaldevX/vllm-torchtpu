@@ -172,7 +172,7 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
     spb = r // tb
     steps = 2 * len(chip_order) * spb
     gt = COMBINE_GROUP
-    ch = COMBINE_CHUNK
+    ch = min(2, COMBINE_CHUNK) if tb % 2 == 0 else 1
     lane_blocks = hidden // LANES
     RC = 16
     CC = 512 if W % 512 == 0 else LANES
@@ -182,6 +182,20 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
 
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
+        step_r = 32 if r >= 32 and r % 32 == 0 else RC
+        step_c = W if W <= 2048 else next(
+            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        )
+        if (r // step_r) * (W // step_c) <= 32:
+            for a in range(0, r, step_r):
+                rs = pl.ds(a, step_r)
+                for b in range(0, W, step_c):
+                    cs = pl.ds(b, step_c)
+                    dst[rs, cs] = (
+                        dst[rs, cs].astype(jnp.float32)
+                        + src[rs, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+            return
 
         def rows(a, carry):
             rs = pl.ds(pl.multiple_of(a * RC, RC), RC)

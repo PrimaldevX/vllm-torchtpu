@@ -487,5 +487,90 @@ def test_8c_combine_scatter_tpu7x_export_and_axes(monkeypatch):
     assert "moe_combine_scatter_c8_t2048_k9_b32" in exp.mlir_module()
 
 
+def _wide_8c_cases():
+    run = _interpreter(cores=8)
+    rng = np.random.default_rng(3072)
+    rs_table = jnp.asarray(rc.peer_table(SHUFFLED_8, "reduce_scatter"))
+    cs_table = jnp.asarray(combine_scatter.scatter_table(SHUFFLED_8))
+    cores, t_rows, k_dim, hidden = 8, 256, 256, 6144
+    x = _ints(rng, 8, (cores, t_rows, hidden), jnp.bfloat16)
+    rs_res = _checked(
+        *run(
+            lambda r, a: rc.reduce_scatter(a, r, rs_table, axis=AXIS),
+            x,
+            detect_races=False,
+        ),
+        _exact_scatter(x, 1, cores=cores),
+    )
+
+    def proj(r, x_q, x_s, w_q, w_s):
+        fused = rc.matmul_reduce_scatter(x_q, x_s, w_q, w_s, r, rs_table, axis=AXIS)
+        y = jnp.dot(x_q.astype(jnp.float32), w_q.astype(jnp.float32))
+        partial = (y * x_s * w_s).astype(jnp.bfloat16)
+        return fused, rc.reduce_scatter(partial, r, rs_table, axis=AXIS)
+
+    w_q = np.broadcast_to(_ints(rng, 3, (k_dim, hidden), F8), (cores, k_dim, hidden))
+    w_s = np.broadcast_to(2.0 ** rng.integers(-4, 1, hidden), (cores, hidden))
+    (fused, separate), _ = run(
+        proj,
+        _ints(rng, 3, (cores, t_rows, k_dim), F8),
+        (2.0 ** rng.integers(-4, 1, (cores, t_rows, 1))).astype(np.float32),
+        w_q,
+        w_s.astype(np.float32),
+        detect_races=False,
+    )
+    mrs_res = _checked(fused, False, separate)
+
+    tokens, topk, slab_rows = 512, 2, 32
+    slab = _ints(rng, 2, (cores, slab_rows, hidden // rc.LANES, rc.LANES), jnp.bfloat16)
+    coeff = _ints(rng, 2, (cores, tokens, topk), np.float32)
+    slab_row = rng.integers(0, slab_rows, (cores, tokens, topk)).astype(np.int32)
+    picked = np.take_along_axis(
+        np.asarray(slab, np.float32).reshape(cores, slab_rows, 1, hidden),
+        slab_row[..., None],
+        axis=1,
+    )
+    combined = (picked * coeff[..., None]).sum(2)
+    out_cs, _ = run(
+        lambda r, s, c, i: combine_scatter.combine_scatter(
+            s, c, i, r, cs_table, axis=AXIS, interpret=True
+        ),
+        slab,
+        coeff,
+        slab_row,
+        detect_races=False,
+    )
+    cs_res = _checked(out_cs, False, _exact_scatter(combined, 1, cores=cores))
+    print(
+        "RESULT " + json.dumps({"rs": rs_res, "mrs": mrs_res, "cs": cs_res}),
+        flush=True,
+    )
+
+
+def test_8c_wide_w3072_bit_for_bit():
+    """8-core W=3072 (hidden=6144) exercises the >2048 divisor column-tiling path
+    bit-for-bit across reduce_scatter, matmul_reduce_scatter, and combine_scatter."""
+    flags = os.environ.get("XLA_FLAGS", "")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count=8"
+        " --xla_allow_excess_precision=false",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, __file__, "wide_8"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    got = _result(proc)
+    for k, v in got.items():
+        assert v["equal"], (k, v)
+
+
 if __name__ == "__main__":
-    _worker(sys.argv[1])
+    if sys.argv[1] == "wide_8":
+        _wide_8c_cases()
+    else:
+        _worker(sys.argv[1])

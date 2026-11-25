@@ -386,13 +386,19 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
 
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
-        if r * W <= 128 * 2048 and W <= 2048:
-            step_r = 32 if r >= 32 and r % 32 == 0 else RC
+        step_r = 32 if r >= 32 and r % 32 == 0 else RC
+        step_c = W if W <= 2048 else next(
+            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        )
+        if (r // step_r) * (W // step_c) * slots * nsub <= 360:
             for a in range(0, r, step_r):
                 rs = pl.ds(a, step_r)
-                dst[rs, :] = (
-                    dst[rs, :].astype(jnp.float32) + src[rs, :].astype(jnp.float32)
-                ).astype(jnp.bfloat16)
+                for b in range(0, W, step_c):
+                    cs = pl.ds(b, step_c)
+                    dst[rs, cs] = (
+                        dst[rs, cs].astype(jnp.float32)
+                        + src[rs, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
             return
 
         def rows(a, carry):
@@ -800,6 +806,21 @@ def matmul_reduce_scatter(
         return buf.at[j * slots + s]
 
     def add_into(dst, src):
+        step_r = 32 if r >= 32 and r % 32 == 0 else RC
+        step_c = W if W <= 2048 else next(
+            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        )
+        if (r // step_r) * (W // step_c) * slots * nsub <= 360:
+            for a in range(0, r, step_r):
+                rs = pl.ds(a, step_r)
+                for b in range(0, W, step_c):
+                    cs = pl.ds(b, step_c)
+                    dst[rs, cs] = (
+                        dst[rs, cs].astype(jnp.float32)
+                        + src[rs, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+            return
+
         def rows(a, carry):
             rs = pl.ds(pl.multiple_of(a * RC, RC), RC)
 
@@ -837,19 +858,17 @@ def matmul_reduce_scatter(
 
         def project(dst, block, j):
             """dst [r, W] = row block `block` of the partial, column part j."""
-            xq = xq_ref[block]
-            xs = xs_ref[block]
 
             def cols(b, carry):
                 cs = pl.ds(pl.multiple_of(j * W + b * CC, CC), CC)
                 y = lax.dot_general(
-                    xq,
+                    xq_ref[block],
                     w_ref[:, cs],
                     (((1,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
                 dst[:, pl.ds(pl.multiple_of(b * CC, CC), CC)] = (
-                    y * xs * ws_ref[:, cs]
+                    y * xs_ref[block] * ws_ref[:, cs]
                 ).astype(jnp.bfloat16)
                 return carry
 

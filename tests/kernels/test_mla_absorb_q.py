@@ -259,9 +259,7 @@ def test_can_use_fused_qb_absorb_gates(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
-    ("tokens", "want_block_t"), [(384, 128), (512, 256), (1024, 512)]
-)
+@pytest.mark.parametrize(("tokens", "want_block_t"), [(384, 128), (512, 256)])
 def test_fused_qb_absorb_matches_prequant_and_head_bit_for_bit(
     monkeypatch, tokens, want_block_t
 ):

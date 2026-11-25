@@ -431,6 +431,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
+    TPU_FUSED_PROJECT_UV: bool = True
 
 
 def _positive_int_list(env_name: str) -> list[int]:
@@ -3173,6 +3174,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS": env_nonnegative_int(
         "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS", 0
     ),
+    # Use the token-major 3D Pallas fused_project_uv kernel inside
+    # project_uv_heads when TPU_DCP_MLA_UV_BEFORE_MERGE projects partials
+    # ahead of the DCP merge. Default on.
+    "TPU_FUSED_PROJECT_UV": env_bool("TPU_FUSED_PROJECT_UV", default=True),
 }
 
 

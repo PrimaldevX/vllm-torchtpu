@@ -45,6 +45,10 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
+from vllm_torchtpu.kernels.mla.project_uv import (
+    can_use_fused_project_uv,
+    fused_project_uv,
+)
 from vllm_torchtpu.layers.core.quantization import quantize_tensor
 from vllm_torchtpu.logger import init_logger
 
@@ -91,6 +95,55 @@ def all_gather_q_nope_pe_heads(
     )
 
 
+_PROJECT_UV_OPS: dict[tuple[torch.dtype, bool], Any] = {}
+
+
+def _register_project_uv_op(out_name: str, scaled: bool) -> None:
+    j_dtype = jnp.dtype(out_name)
+    t_dtype = getattr(torch, out_name)
+
+    if scaled:
+
+        def fn(
+            partial: jax.Array, w_uv: jax.Array, w_uv_scale: jax.Array
+        ) -> jax.Array:
+            return fused_project_uv(
+                partial, w_uv, w_uv_scale, out_dtype=j_dtype
+            )
+
+        def fake(
+            partial: torch.Tensor, w_uv: torch.Tensor, w_uv_scale: torch.Tensor
+        ) -> torch.Tensor:
+            del w_uv_scale
+            t, h, _ = partial.shape
+            return torch.empty(
+                (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
+            )
+
+    else:
+
+        def fn(partial: jax.Array, w_uv: jax.Array) -> jax.Array:
+            return fused_project_uv(partial, w_uv, None, out_dtype=j_dtype)
+
+        def fake(partial: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
+            t, h, _ = partial.shape
+            return torch.empty(
+                (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
+            )
+
+    op_name = f"pallas::mla_project_uv_{out_name}" + (
+        "_scaled" if scaled else ""
+    )
+    op = pallas.jax_op(op_name, fn)
+    op.register_fake(fake)
+    _PROJECT_UV_OPS[(t_dtype, scaled)] = op
+
+
+for _uv_out_name in ("bfloat16", "float32"):
+    for _uv_scaled in (False, True):
+        _register_project_uv_op(_uv_out_name, _uv_scaled)
+
+
 def project_uv_heads(
     partial: torch.Tensor,
     w_uv: torch.Tensor,
@@ -103,6 +156,33 @@ def project_uv_heads(
     W_UV is linear and the merge weights are per (token, head), so projecting
     each partial before the merge gives the same result as projecting after.
     """
+    if (
+        envs.TPU_FUSED_PROJECT_UV
+        and partial.device.type == "tpu"
+        and partial.ndim == 3
+        and w_uv.ndim == 3
+        and partial.dtype == torch.bfloat16
+        and w_uv.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+        and out_dtype in (torch.bfloat16, torch.float32)
+        and can_use_fused_project_uv(
+            partial.shape[0],
+            partial.shape[1],
+            partial.shape[2],
+            w_uv.shape[2],
+        )
+    ):
+        op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None)]
+        p_c = partial if partial.is_contiguous() else partial.contiguous()
+        w_c = w_uv if w_uv.is_contiguous() else w_uv.contiguous()
+        if w_uv_scale is None:
+            return op(p_c, w_c)
+        s_c = (
+            w_uv_scale
+            if w_uv_scale.is_contiguous()
+            else w_uv_scale.contiguous()
+        )
+        return op(p_c, w_c, s_c)
+
     if out_dtype != torch.float32 and w_uv_scale is None:
         # One MXU pass that writes the narrow dtype directly.
         out = torch.bmm(partial.transpose(0, 1), w_uv.to(partial.dtype))

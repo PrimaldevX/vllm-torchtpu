@@ -23,6 +23,7 @@ from jax.experimental import topologies
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla.project_uv import (
+    _choose_token_block,
     can_use_fused_project_uv,
     fused_project_uv,
 )
@@ -68,11 +69,11 @@ def _reference_project_uv_tiled(
     w_uv: jax.Array,
     w_uv_scale: jax.Array | None,
     out_dtype: jnp.dtype,
-    block_t: int = 16,
+    block_t: int | None = None,
 ) -> jax.Array:
-    """Exact bit-for-bit reference matching the 16-row ``jnp.dot`` tile shape."""
+    """Exact bit-for-bit reference matching the kernel's ``jnp.dot`` tile shape."""
     tokens, heads, _ = partial.shape
-    step = min(tokens, block_t)
+    step = _choose_token_block(tokens) if block_t is None else min(tokens, block_t)
     row_blocks = []
     for t0 in range(0, tokens, step):
         p_tile = partial[t0 : t0 + step].astype(jnp.bfloat16)
@@ -93,12 +94,21 @@ def _reference_project_uv_tiled(
 
 def test_can_use_fused_project_uv_predicates():
     assert can_use_fused_project_uv(64, 64, 512, 256)
+    assert can_use_fused_project_uv(72, 64, 512, 256)
     assert can_use_fused_project_uv(80, 64, 512, 256)
     assert can_use_fused_project_uv(96, 64, 512, 256)
     assert can_use_fused_project_uv(160, 64, 512, 256)
     assert can_use_fused_project_uv(192, 64, 512, 256)
     assert can_use_fused_project_uv(224, 64, 512, 256)
+    assert can_use_fused_project_uv(256, 64, 512, 256)
+    assert can_use_fused_project_uv(384, 64, 512, 256)
     assert can_use_fused_project_uv(512, 64, 512, 256)
+    assert _choose_token_block(72) == 72
+    assert _choose_token_block(80) == 80
+    assert _choose_token_block(192) == 192
+    assert _choose_token_block(256) == 256
+    assert _choose_token_block(384) == 192
+    assert _choose_token_block(512) == 256
     assert not can_use_fused_project_uv(4, 64, 512, 256)
     assert not can_use_fused_project_uv(12, 64, 512, 256)
     assert not can_use_fused_project_uv(64, 4, 512, 256)
@@ -106,7 +116,7 @@ def test_can_use_fused_project_uv_predicates():
     assert not can_use_fused_project_uv(64, 64, 512, 64)
 
 
-@pytest.mark.parametrize("tokens", [8, 16, 64, 80, 96, 160, 192, 512])
+@pytest.mark.parametrize("tokens", [8, 16, 64, 72, 80, 96, 160, 192, 384, 512])
 @pytest.mark.parametrize("out_dtype", [jnp.bfloat16, jnp.float32])
 def test_fused_project_uv_fp8_scaled_race_checked(tokens, out_dtype):
     rng = np.random.default_rng(100 + tokens)
@@ -143,7 +153,7 @@ def test_fused_project_uv_fp8_scaled_race_checked(tokens, out_dtype):
         _assert_close_to_f64_bf16(actual, ref_f64)
 
 
-@pytest.mark.parametrize("tokens", [16, 96])
+@pytest.mark.parametrize("tokens", [16, 80, 96, 192])
 def test_fused_project_uv_bf16_unscaled_race_checked(tokens):
     rng = np.random.default_rng(200 + tokens)
     heads, latent_dim, v_head_dim = 16, 512, 256
@@ -171,7 +181,7 @@ def test_fused_project_uv_bf16_unscaled_race_checked(tokens):
     _assert_close_to_f64_bf16(actual, ref_f64)
 
 
-@pytest.mark.parametrize("tokens", [64, 96, 160, 192, 224])
+@pytest.mark.parametrize("tokens", [64, 72, 80, 96, 160, 192, 224, 256, 384, 512])
 def test_fused_project_uv_lowers_on_tpu7x(tokens, monkeypatch):
     from jax._src import tpu_custom_call
 

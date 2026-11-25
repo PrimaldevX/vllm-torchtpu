@@ -35,13 +35,15 @@ from jax.experimental.pallas import tpu as pltpu
 
 HEAD_BLOCK = 8
 LANE_ALIGN = 128
-MAX_TOKEN_BLOCK = 16
+MAX_TOKEN_BLOCK = 256
 
 
 def _choose_token_block(tokens: int) -> int:
-    """Largest multiple of 8 at most ``MAX_TOKEN_BLOCK`` that divides ``tokens``."""
-    for blk in (16, 8):
-        if blk <= MAX_TOKEN_BLOCK and tokens % blk == 0:
+    """Largest multiple of ``HEAD_BLOCK`` up to ``MAX_TOKEN_BLOCK`` that
+    divides ``tokens``."""
+    upper = min(tokens, MAX_TOKEN_BLOCK)
+    for blk in range((upper // HEAD_BLOCK) * HEAD_BLOCK, 0, -HEAD_BLOCK):
+        if tokens % blk == 0:
             return blk
     return 0
 
@@ -106,8 +108,18 @@ def fused_project_uv(
         if partial.dtype == jnp.bfloat16
         else partial.astype(jnp.bfloat16)
     )
-    # Head-outer grid keeps each 8-head W_UV block pinned in VMEM across all
-    # token tiles while 16-token inner tiles fit in VREGs without spilling.
+    try:
+        vmem_limit = (
+            None
+            if interpret
+            else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+        )
+    except ValueError:
+        vmem_limit = None
+    # Head-outer grid keeps each 8-head W_UV block pinned in VMEM across token
+    # tiles; for decode buckets <= 256 tokens, block_t == tokens executes a
+    # single MXU pass per 8-head weight block instead of reloading W_UV per
+    # 16-row strip.
     grid = (heads // HEAD_BLOCK, tokens // block_t)
 
     if w_uv_scale is not None:
@@ -146,6 +158,7 @@ def fused_project_uv(
             ),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel", "parallel"),
+                vmem_limit_bytes=vmem_limit,
             ),
             interpret=interpret,
             name=f"fused_project_uv_t{tokens}_h{heads}_v{v_head_dim}",
@@ -180,6 +193,7 @@ def fused_project_uv(
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
+            vmem_limit_bytes=vmem_limit,
         ),
         interpret=interpret,
         name=f"fused_project_uv_unscaled_t{tokens}_h{heads}_v{v_head_dim}",

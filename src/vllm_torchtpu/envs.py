@@ -428,6 +428,7 @@ if TYPE_CHECKING:
     TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
+    TPU_DCP_ONLINE_LSE_COMBINE_WIRE: str = "bf16"
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
@@ -3174,6 +3175,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the unchunked VMEM footprint still fits budget (0 keeps 96).
     "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS": env_nonnegative_int(
         "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS", 0
+    ),
+    # Inter-chip (Stage 1) payload of the TPU_DCP_ONLINE_LSE_COMBINE pairs mode:
+    # "bf16" (default, unchanged) or "int8", which sends each chip-merged block
+    # as int8 with one f32 scale per (token, head) row and halves the
+    # inter-chip bytes of the decode combine. Lossy: gate it on accuracy runs.
+    # Ignored (bf16) when the combine resolves to the flat mode.
+    "TPU_DCP_ONLINE_LSE_COMBINE_WIRE": env_with_choices(
+        "TPU_DCP_ONLINE_LSE_COMBINE_WIRE",
+        "bf16",
+        ["", "bf16", "int8"],
+        case_sensitive=False,
     ),
     # Use the token-major 3D Pallas fused_project_uv kernel inside
     # project_uv_heads when TPU_DCP_MLA_UV_BEFORE_MERGE projects partials

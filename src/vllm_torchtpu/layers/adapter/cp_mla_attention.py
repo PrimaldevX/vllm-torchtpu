@@ -2310,6 +2310,10 @@ def _ensure_online_lse_combine_op(
         envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS
         or MAX_SINGLE_PASS_TOKENS
     )
+    # The int8 inter-chip wire exists only in the pairs mode's Stage 1.
+    wire = (envs.TPU_DCP_ONLINE_LSE_COMBINE_WIRE or "bf16").strip().lower()
+    if mode != "pairs":
+        wire = "bf16"
 
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
     assert len(lane_axes) <= 1, mesh.axis_names
@@ -2321,7 +2325,7 @@ def _ensure_online_lse_combine_op(
     if multi_lane and _DCP_LANE is None:
         _DCP_LANE = dcp_lane_operand(torch.device("tpu"))
 
-    key = (world, mode, use_live, out_vmem, max_single_pass_tokens)
+    key = (world, mode, use_live, out_vmem, max_single_pass_tokens, wire)
     cached = _ONLINE_COMBINE_OPS.get(key)
     if cached is not None:
         return cached
@@ -2355,6 +2359,26 @@ def _ensure_online_lse_combine_op(
                 weighted, DCP_AXIS_NAME, scatter_dimension=1, tiled=True
             )
             return merged.astype(o.dtype)
+        trace_wire = wire
+        if wire != "bf16" and not online_lse_combine_supported(
+            tokens,
+            heads,
+            world,
+            vdim,
+            mode=mode,
+            max_single_pass_tokens=max_single_pass_tokens,
+            wire=wire,
+        ):
+            logger.warning_once(
+                "TPU_DCP_ONLINE_LSE_COMBINE_WIRE=%s unsupported at trace shape "
+                "(tokens=%d, heads=%d, world=%d, vdim=%d); this bucket keeps bf16.",
+                wire,
+                tokens,
+                heads,
+                world,
+                vdim,
+            )
+            trace_wire = "bf16"
         return dcp_online_lse_combine(
             o,
             lse_f32,
@@ -2367,6 +2391,7 @@ def _ensure_online_lse_combine_op(
             live_tokens=None if live is None else jnp.reshape(live, (1,)),
             out_vmem=out_vmem,
             max_single_pass_tokens=max_single_pass_tokens,
+            wire=trace_wire,
         )
 
     def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
@@ -2375,6 +2400,7 @@ def _ensure_online_lse_combine_op(
 
     op_tag = (
         f"pallas::dcp_online_lse_combine_{mode}_{world}"
+        + ("_q8" if wire == "int8" else "")
         + ("_live" if use_live else "")
         + ("_ov" if out_vmem else "")
     )

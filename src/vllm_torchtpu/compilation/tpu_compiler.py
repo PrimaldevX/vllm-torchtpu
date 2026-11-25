@@ -293,6 +293,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
     # Offloading tier entries and hit length only.
     "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
+    # Order of the scheduler's waiting queue only.
+    "TPU_PREFIX_AWARE_RANK_WITH_TIER",
     # Offloading tier LRU order only.
     "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",

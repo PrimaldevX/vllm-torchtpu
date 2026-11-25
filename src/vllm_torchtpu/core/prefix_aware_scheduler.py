@@ -93,16 +93,27 @@ prompt chunks change.
 
 With TPU_PREFIX_AWARE_MAX_LONG_RUNNING > 0, admission of waiting requests whose
 uncached prompt tokens (including offload-tier warmth when
-TPU_PREFIX_AWARE_TIER_WARMTH=1) exceed TPU_PREFIX_AWARE_LONG_TOKENS is capped
-so at most TPU_PREFIX_AWARE_MAX_LONG_RUNNING long prefills hold long slots
-concurrently. A running long prefill releases its long slot early once its
-remaining prompt tokens are at most TPU_PREFIX_AWARE_LONG_TOKENS. Warm or short
-turns (at most TPU_PREFIX_AWARE_LONG_TOKENS uncached tokens) are never held by
-this cap and bypass queued long prefills. When TPU_PREFIX_AWARE_STEP_FILL is
-also enabled and an active long prefill drops within TPU_PREFIX_AWARE_LONG_TOKENS
-remaining tokens in this step with step token budget still unused after running
-requests and short waiting prompts, the next waiting long prefill is admitted in
-that same step to fill the tail budget.
+TPU_PREFIX_AWARE_TIER_WARMTH=1 or TPU_PREFIX_AWARE_RANK_WITH_TIER=1) exceed
+TPU_PREFIX_AWARE_LONG_TOKENS is capped so at most
+TPU_PREFIX_AWARE_MAX_LONG_RUNNING long prefills hold long slots concurrently. A
+running long prefill releases its long slot early once its remaining prompt
+tokens are at most TPU_PREFIX_AWARE_LONG_TOKENS. Warm or short turns (at most
+TPU_PREFIX_AWARE_LONG_TOKENS uncached tokens) are never held by this cap and
+bypass queued long prefills. When TPU_PREFIX_AWARE_STEP_FILL is also enabled
+and an active long prefill drops within TPU_PREFIX_AWARE_LONG_TOKENS remaining
+tokens in this step with step token budget still unused after running requests
+and short waiting prompts, the next waiting long prefill is admitted in that
+same step to fill the tail budget.
+
+vLLM's admission counts as cached both the prompt's prefix in HBM and the
+chunks of a KV connector's tier that follow it, which it loads instead of
+computing. The waiting queue counts only the HBM prefix, so a prompt whose
+earlier turns left HBM for the tier ranks as uncached and waits behind every
+shorter prompt, though admission finds most of it cached. With
+TPU_PREFIX_AWARE_RANK_WITH_TIER set, the queue's count (the order of
+admission and which prompts are short) also takes the tier's chunks after the
+HBM prefix, read once per stay in the queue without changing the tier. Only
+the order of admission changes; every request computes the same tokens.
 
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
@@ -111,6 +122,7 @@ Enable with:
     TPU_PREFIX_AWARE_SHORT_TOKENS=2048 (optional, with short prompts)
     TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX=1 (optional)
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK=1 (optional, with short prompts)
+    TPU_PREFIX_AWARE_RANK_WITH_TIER=1 (optional, with an offloading connector)
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING=1 (optional)
     TPU_PREFIX_AWARE_LONG_TOKENS=8192 (optional, with MAX_LONG_RUNNING)
     TPU_PREFIX_AWARE_STEP_FILL=1 (optional, with MAX_LONG_RUNNING)
@@ -272,6 +284,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
                 "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX, and "
                 "TPU_PREFIX_AWARE_MAX_LONG_RUNNING."
             )
+        if self._tier is not None and self._tier_warmth:
+            raise NotImplementedError(
+                "TPU_PREFIX_AWARE_RANK_WITH_TIER already counts the tier in the "
+                "window's rank; unset TPU_PREFIX_AWARE_TIER_WARMTH."
+            )
         if self.hold_shared_prefix and not self.kv_cache_manager.enable_caching:
             raise NotImplementedError(
                 "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX needs prefix caching; use "
@@ -282,7 +299,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             "PrefixAwareScheduler ACTIVE (window=%d, tier_warmth=%s, "
             "follow shared prefix: %s, short prompts first: %s; "
             "hold shared prefix: %s; short step: %s; "
-            "short prompts take the oldest long chunk: %s; "
+            "short prompts take the oldest long chunk: %s; rank with tier: %s; "
             "max long running: %s; step fill: %s)",
             self.WINDOW,
             self._tier_warmth,
@@ -295,6 +312,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             if self.short_step_tokens is None
             else f"{self.short_step_tokens} tokens",
             "on" if self.shorts_take_oldest_chunk else "off",
+            "on" if self._tier is not None else "off",
             "off"
             if self.max_long_running <= 0
             else f"{self.max_long_running} (> {self.long_prefill_tokens} tokens)",
@@ -375,7 +393,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
                 self.waiting.prepend_request(request)
         if self.short_prompt_tokens is not None or self.max_long_running > 0:
             self._note_admitted_prompts(output)
-        elif self.hold_shared_prefix:
+        elif self.hold_shared_prefix or self._tier is not None:
             self._forget_requests_that_left_waiting()
         if self.follow_shared_prefix:
             self._restore_rejoined_places()
@@ -491,6 +509,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         held_ids = {request.request_id for request in held}
         for request_id in self._held_last_step - held_ids:
             self._uncached_by_request.pop(request_id, None)
+            self._tier_prefix_by_request.pop(request_id, None)
         self._held_last_step = held_ids
         if held:
             waiting = self.waiting
@@ -762,6 +781,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             self._uncached_admitted.pop(req_id, None)
             self._uncached_by_request.pop(req_id, None)
             self._tier_cache.pop(req_id, None)
+            self._tier_prefix_by_request.pop(req_id, None)
             self._followers.pop(req_id, None)
             self._followed_steps.pop(req_id, None)
             self._rejoins.pop(req_id, None)
@@ -814,7 +834,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             self._prefix_warmth(request)
             if self._tier_warmth
             and self.kv_cache_manager.prefix_cache_lookup_enabled(request)
-            else self._cached_prefix_tokens(request)
+            else self._admission_cached_tokens(request)
         )
         return max(request.num_prompt_tokens - warm, 0)
 
@@ -1414,7 +1434,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return 0, 0
-        tier_tokens = self._tier_tokens(request, hbm_tokens)
+        tier_tokens = (
+            self._tier_tokens(request, hbm_tokens)
+            if self._tier is None
+            else self._tier_prefix_once(request, hbm_tokens) - hbm_tokens
+        )
         return hbm_tokens + tier_tokens, tier_tokens
 
     def _prefix_warmth(self, request: Request) -> int:

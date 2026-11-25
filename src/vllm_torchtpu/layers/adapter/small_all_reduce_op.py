@@ -316,6 +316,8 @@ def _build_matmul_all_reduce(
     max_m: int,
     lane_axis: str | None = None,
     pair_rows: int = 0,
+    ag_pair_rows: int = 0,
+    wire: str = "bf16",
 ):
     """The fused op over ``mesh``: fn(x [rows, k] bf16, w [k, n] fp8, w_s [n] f32,
     rank int32 [1] [, lane int32 [1]]) per core -> the sum over the cores of
@@ -338,6 +340,8 @@ def _build_matmul_all_reduce(
                 lane=lane,
                 waves=waves,
                 pair_rows=pair_rows,
+                ag_pair_rows=ag_pair_rows,
+                wire=wire,
                 max_m=max_m,
                 limit_m=limit_m,
             )
@@ -379,6 +383,8 @@ def _build_matmul_all_reduce(
             axis=EP_AXIS_NAME,
             waves=waves,
             pair_rows=pair_rows,
+            ag_pair_rows=ag_pair_rows,
+            wire=wire,
             max_m=max_m,
             limit_m=limit_m,
         )
@@ -408,6 +414,8 @@ def _build_uv_matmul_all_reduce(
     scaled: bool = False,
     lane_axis: str | None = None,
     pair_rows: int = 0,
+    ag_pair_rows: int = 0,
+    wire: str = "bf16",
 ):
     """The fused op with W_UV first: fn(x_lat [rows, heads * latent], w_uv [heads,
     latent, v], [w_uv_s,] w [heads * v, n] fp8, w_s [n] f32, rank int32 [1]
@@ -435,6 +443,8 @@ def _build_uv_matmul_all_reduce(
                     w_uv_scale=w_uv_s,
                     waves=waves,
                     pair_rows=pair_rows,
+                    ag_pair_rows=ag_pair_rows,
+                    wire=wire,
                     max_m=max_m,
                     limit_m=limit_m,
                 )
@@ -483,6 +493,8 @@ def _build_uv_matmul_all_reduce(
                 w_uv_scale=w_uv_s,
                 waves=waves,
                 pair_rows=pair_rows,
+                ag_pair_rows=ag_pair_rows,
+                wire=wire,
                 max_m=max_m,
                 limit_m=limit_m,
             )
@@ -531,6 +543,8 @@ def _build_uv_matmul_all_reduce(
                 lane=lane,
                 waves=waves,
                 pair_rows=pair_rows,
+                ag_pair_rows=ag_pair_rows,
+                wire=wire,
                 max_m=max_m,
                 limit_m=limit_m,
             )
@@ -575,6 +589,8 @@ def _build_uv_matmul_all_reduce(
             out_dtype=jax.numpy.bfloat16,
             waves=waves,
             pair_rows=pair_rows,
+            ag_pair_rows=ag_pair_rows,
+            wire=wire,
             max_m=max_m,
             limit_m=limit_m,
         )
@@ -968,13 +984,20 @@ def prebuild(hidden_size: int = 0) -> None:
         _AR_VALID_OP = _build_valid_rows_all_reduce(
             ar_mesh, _VALID_TILE_ROWS, **lane_kw
         )
-    fused_pair_rows = _PAIR_ROWS if envs.TPU_FUSED_OPROJ_AR_CHIP_PAIRS else 0
+    oproj_wire = (envs.TPU_FUSED_OPROJ_AR_WIRE or "bf16").lower()
+    fused_pair_rows = (
+        _PAIR_ROWS
+        if (envs.TPU_FUSED_OPROJ_AR_CHIP_PAIRS or oproj_wire != "bf16")
+        else 0
+    )
     if envs.TPU_FUSED_OPROJ_AR and tp_all_reduce:
         _MM_AR_OP = _build_matmul_all_reduce(
             ar_mesh,
             envs.TPU_FUSED_OPROJ_AR_WAVES,
             fused_max_rows(),
             pair_rows=fused_pair_rows,
+            ag_pair_rows=_PAIR_ROWS,
+            wire=oproj_wire,
             **lane_kw,
         )
         if envs.TPU_FUSED_UV_OPROJ:
@@ -983,6 +1006,8 @@ def prebuild(hidden_size: int = 0) -> None:
                 envs.TPU_FUSED_OPROJ_AR_WAVES,
                 fused_max_rows(),
                 pair_rows=fused_pair_rows,
+                ag_pair_rows=_PAIR_ROWS,
+                wire=oproj_wire,
                 **lane_kw,
             )
             _UV_SCALED_MM_AR_OP = _build_uv_matmul_all_reduce(
@@ -991,6 +1016,8 @@ def prebuild(hidden_size: int = 0) -> None:
                 fused_max_rows(),
                 scaled=True,
                 pair_rows=fused_pair_rows,
+                ag_pair_rows=_PAIR_ROWS,
+                wire=oproj_wire,
                 **lane_kw,
             )
     logger.info(

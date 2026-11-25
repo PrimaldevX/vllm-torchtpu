@@ -1198,6 +1198,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta,
                 kv_cache_mode,
                 verify_share_cfg,
+                envs.TPU_SC_TOPK_COOP_V2,
+                envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
             ),
             build_op,
         )

@@ -426,6 +426,8 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
+    TPU_FUSED_OPROJ_AR_WIRE: str = "bf16"
+    TPU_SMALL_ALL_GATHER_CHIP_PAIRS: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_WIRE: str = "bf16"
@@ -3165,6 +3167,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fp8_oproj_all_reduce / fp8_uv_oproj_all_reduce from _PAIR_ROWS rows up.
     "TPU_FUSED_OPROJ_AR_CHIP_PAIRS": env_bool(
         "TPU_FUSED_OPROJ_AR_CHIP_PAIRS", default=False
+    ),
+    # Inter-chip Stage-1 reduce-scatter payload of fp8_oproj_all_reduce /
+    # fp8_uv_oproj_all_reduce when TPU_SMALL_ALL_REDUCE_CHIP_PAIRS is armed:
+    # "bf16" (default: uses pairs RS only when TPU_FUSED_OPROJ_AR_CHIP_PAIRS is
+    # set, while always using lossless chip-paired 2-stage all-gather from
+    # _PAIR_ROWS rows up), "int16" (15-bit per-channel scaled int16 + f32 scale
+    # header over ICI, avoiding intermediate bf16 pair rounding), or "int8"
+    # (per-channel scaled int8 + f32 scale header over ICI).
+    "TPU_FUSED_OPROJ_AR_WIRE": env_with_choices(
+        "TPU_FUSED_OPROJ_AR_WIRE",
+        "bf16",
+        ["", "bf16", "int16", "int8"],
+        case_sensitive=False,
+    ),
+    # Run the DCP indexer's small_all_gather in 2-stage chip-paired mode on
+    # meshes of >= 4 even cores (adjacent rank pairs on the same chip), halving
+    # inter-chip ICI bytes with bitwise-identical output.
+    "TPU_SMALL_ALL_GATHER_CHIP_PAIRS": env_bool(
+        "TPU_SMALL_ALL_GATHER_CHIP_PAIRS", default=False
     ),
     # Override the 64-token cutoff up to which TPU_DCP_MLA_MIXED_BODY_SMALL
     # applies on live-group DCP sparse MLA buckets (0 keeps 64).

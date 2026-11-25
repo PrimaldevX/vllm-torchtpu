@@ -202,10 +202,50 @@ def _all_reduce_pairs(partials):
     return acc.astype(jnp.bfloat16)
 
 
+def _all_reduce_pairs_quantized(partials, wire: str):
+    """Exact numpy oracle for Stage-1 per-channel quantized (`int16` or `int8`)
+    chip-pair reduce-scatter + Stage-2 chip-paired all-gather."""
+    n = len(partials)
+    chips = n // 2
+    q_max = np.float32(32767.0 if wire == "int16" else 127.0)
+    q_dtype = np.int16 if wire == "int16" else np.int8
+    dequant_chips = []
+    for c in range(chips):
+        pair_f32 = partials[2 * c].astype(np.float32) + partials[2 * c + 1].astype(
+            np.float32
+        )
+        amax = np.max(np.abs(pair_f32), axis=0, keepdims=True)
+        s_c = np.where(amax == 0, np.float32(1.0), amax * (np.float32(1.0) / q_max))
+        q_c = np.clip(
+            np.rint(pair_f32 * (np.float32(1.0) / s_c)), -q_max, q_max
+        ).astype(q_dtype)
+        dequant_chips.append(q_c.astype(np.float32) * s_c)
+    acc = dequant_chips[0]
+    for dc in dequant_chips[1:]:
+        acc = acc + dc
+    return acc.astype(jnp.bfloat16)
+
+
+def test_wire_validation_and_env_choices(monkeypatch):
+    from vllm_torchtpu import envs
+
+    assert envs.TPU_FUSED_OPROJ_AR_WIRE == "bf16"
+    for valid in ("bf16", "int16", "int8", "INT16", ""):
+        monkeypatch.setenv("TPU_FUSED_OPROJ_AR_WIRE", valid)
+        assert envs.TPU_FUSED_OPROJ_AR_WIRE.lower() == valid.lower()
+    monkeypatch.setenv("TPU_FUSED_OPROJ_AR_WIRE", "fp4")
+    with pytest.raises(ValueError):
+        _ = envs.TPU_FUSED_OPROJ_AR_WIRE
+    monkeypatch.delenv("TPU_FUSED_OPROJ_AR_WIRE", raising=False)
+    with pytest.raises(ValueError, match="wire"):
+        k._norm_wire("fp16")
+
+
 def test_tpu7x_export_tp16_up_to_m256(on_16_devices):
     """TPU7x export verification for TP16 o_proj (1024, 6144) through m=256."""
     assert on_16_devices["tpu7x_export_tp16_m256_ok"]
     assert on_16_devices["tpu7x_export_pairs_ok"]
+    assert on_16_devices["tpu7x_export_k2_modes_ok"]
 
 
 @pytest.mark.parametrize("m", (32, 64, 96))
@@ -219,6 +259,29 @@ def test_chip_pairs_mode_is_bit_for_bit_and_race_free(on_16_devices, m):
     ):
         got = on_16_devices[key]
         assert got["equal"] and not got["races"], (key, got)
+
+
+@pytest.mark.parametrize("m", (32, 80, 96))
+def test_ag_pairs_and_quantized_wires_are_accurate_and_race_free(on_16_devices, m):
+    """`ag_pair_rows` matches full f32 rank-order all-reduce to 0 ULP with zero
+    races; `wire='int16'` and `wire='int8'` agree bit-for-bit across all cores,
+    match their quantized oracles to >= 99.9% exact 0-ULP (within 1-f32-ULP
+    reciprocal ties), and `int16` cuts `bf16` chip-pair rounding error by > 2.5x."""
+    ag = on_16_devices[f"tp8_agpairs_uv_{m}"]
+    assert ag["equal_f32_ar"] and not ag["races"], ag
+
+    q16 = on_16_devices[f"tp8_pairs_int16_uv_{m}"]
+    assert q16["all_cores_equal"] and not q16["races"], q16
+    assert q16["oracle_exact_frac"] >= 0.9995, q16
+    assert q16["oracle_within_tie_tol"], q16
+    assert q16["f32_rel_l2"] < 0.0012, q16
+    assert q16["f32_rel_l2"] < 0.5 * q16["bf16_pairs_rel_l2"], q16
+
+    q8 = on_16_devices[f"tp8_pairs_int8_uv_{m}"]
+    assert q8["all_cores_equal"] and not q8["races"], q8
+    assert q8["oracle_exact_frac"] >= 0.999, q8
+    assert q8["oracle_within_tie_tol"], q8
+    assert q8["f32_rel_l2"] < 0.01, q8
 
 
 def _worker():
@@ -424,6 +487,122 @@ def _worker():
             equal=all(same(o, want_p8) for o in out_p8), races=races_p8
         )
 
+    def uv_agpairs8(r, x_lat, w_uv_r, w_uv_sr, w, s):
+        return k.fp8_uv_matmul_all_reduce(
+            x_lat,
+            w_uv_r,
+            w,
+            s,
+            r,
+            num_cores=n8,
+            axis=AXIS,
+            out_dtype=jnp.bfloat16,
+            w_uv_scale=w_uv_sr,
+            waves=True,
+            pair_rows=0,
+            ag_pair_rows=16,
+            max_m=k.LIMIT_M,
+        )
+
+    def uv_pairs8_wire(wire_mode):
+        def _fn(r, x_lat, w_uv_r, w_uv_sr, w, s):
+            return k.fp8_uv_matmul_all_reduce(
+                x_lat,
+                w_uv_r,
+                w,
+                s,
+                r,
+                num_cores=n8,
+                axis=AXIS,
+                out_dtype=jnp.bfloat16,
+                w_uv_scale=w_uv_sr,
+                waves=True,
+                pair_rows=16,
+                wire=wire_mode,
+                max_m=k.LIMIT_M,
+            )
+
+        return _fn
+
+    for m in (32, 80, 96):
+        x_lat_k2 = rng.standard_normal((n8, m, heads8 * LATENT)).astype(jnp.bfloat16)
+        v_k2 = (
+            np.einsum(
+                "nmhc,nhcv->nmhv",
+                np.asarray(x_lat_k2, np.float32).reshape(n8, m, heads8, LATENT),
+                np.asarray(w_uv_fp8, np.float32),
+            )
+            * np.asarray(w_uv_s_3d, np.float32).transpose(0, 2, 1, 3)
+        ).reshape(n8, m, k8).astype(jnp.bfloat16)
+        parts_k2 = [_partial(v_k2[r], w_q8[r], w_s8[r]) for r in range(n8)]
+        want_f32_ar = _all_reduce(parts_k2)
+        want_bf16_pairs = _all_reduce_pairs(parts_k2)
+        f32_ar_np = np.asarray(want_f32_ar, np.float32)
+        f32_norm = max(float(np.linalg.norm(f32_ar_np)), 1e-8)
+        bf16_pairs_rel_l2 = float(
+            np.linalg.norm(np.asarray(want_bf16_pairs, np.float32) - f32_ar_np)
+            / f32_norm
+        )
+
+        out_agp, races_agp = run_on(
+            mesh8, n8, uv_agpairs8, x_lat_k2, w_uv_fp8, w_uv_s_3d, w_q8, w_s8
+        )
+        result[f"tp8_agpairs_uv_{m}"] = dict(
+            equal_f32_ar=all(same(o, want_f32_ar) for o in out_agp),
+            races=races_agp,
+        )
+
+        def check_wire_metrics(out_w, want_w, q_max_val):
+            got0 = out_w[0].astype(np.float32)
+            want_f = np.asarray(want_w, np.float32)
+            exact_frac = float(
+                np.mean(out_w[0].view(np.uint16) == np.asarray(want_w).view(np.uint16))
+            )
+            # 1 bf16 ULP (~2^-7 * |want|) + 4 * column_step from 1-f32-ULP reciprocal ties
+            col_max = np.max(np.abs(f32_ar_np), axis=0, keepdims=True) + 1e-4
+            tol = np.maximum(np.abs(want_f) * (2.0**-6), col_max * (4.0 / q_max_val))
+            within_tol = bool(np.all(np.abs(got0 - want_f) <= tol))
+            rel_l2_val = float(np.linalg.norm(got0 - f32_ar_np) / f32_norm)
+            return dict(
+                all_cores_equal=all(same(o, out_w[0]) for o in out_w),
+                oracle_exact_frac=exact_frac,
+                oracle_within_tie_tol=within_tol,
+                f32_rel_l2=rel_l2_val,
+            )
+
+        want_q16 = _all_reduce_pairs_quantized(parts_k2, "int16")
+        out_q16, races_q16 = run_on(
+            mesh8,
+            n8,
+            uv_pairs8_wire("int16"),
+            x_lat_k2,
+            w_uv_fp8,
+            w_uv_s_3d,
+            w_q8,
+            w_s8,
+        )
+        result[f"tp8_pairs_int16_uv_{m}"] = dict(
+            **check_wire_metrics(out_q16, want_q16, 32767.0),
+            bf16_pairs_rel_l2=bf16_pairs_rel_l2,
+            races=races_q16,
+        )
+
+        want_q8 = _all_reduce_pairs_quantized(parts_k2, "int8")
+        out_q8, races_q8 = run_on(
+            mesh8,
+            n8,
+            uv_pairs8_wire("int8"),
+            x_lat_k2,
+            w_uv_fp8,
+            w_uv_s_3d,
+            w_q8,
+            w_s8,
+        )
+        result[f"tp8_pairs_int8_uv_{m}"] = dict(
+            **check_wire_metrics(out_q8, want_q8, 127.0),
+            races=races_q8,
+        )
+
     # Dense down_proj (1536, 6144) on 8 ranks.
     k_down = 1536
     w_qd = rng.integers(-2, 3, (n8, k_down, N_OUT)).astype(F8)
@@ -478,6 +657,55 @@ def _worker():
         )
         assert "custom_call" in exported.mlir_module()
     result["tpu7x_export_ok"] = True
+
+    k2_export_ok = True
+    for m_exp in (80, 96):
+        for p_rows, ag_rows, w_mode, expect_tag in (
+            (0, 64, "bf16", "agpairs"),
+            (64, 64, "int16", "pairs_int16"),
+            (64, 64, "int8", "pairs_int8"),
+        ):
+            fn_k2 = jax.jit(
+                jax.shard_map(
+                    lambda xl, wuv, wuvs, w, s, r, _p=p_rows, _ag=ag_rows, _w=w_mode: (
+                        k.fp8_uv_matmul_all_reduce(
+                            xl,
+                            wuv,
+                            w,
+                            s,
+                            r,
+                            num_cores=n8,
+                            axis=AXIS,
+                            out_dtype=jnp.bfloat16,
+                            w_uv_scale=wuvs,
+                            waves=True,
+                            pair_rows=_p,
+                            ag_pair_rows=_ag,
+                            wire=_w,
+                            max_m=k.EXTENDED_LIMIT_M,
+                            limit_m=k.EXTENDED_LIMIT_M,
+                        )
+                    ),
+                    mesh=mesh8,
+                    in_specs=(P(AXIS),) * 6,
+                    out_specs=P(AXIS),
+                    check_vma=False,
+                )
+            )
+            exp_k2 = jax.export.export(fn_k2, platforms=["tpu"])(
+                S((n8 * m_exp, heads8 * LATENT), jnp.bfloat16, sharding=sh8),
+                S((n8 * heads8, LATENT, v8), F8, sharding=sh8),
+                S((n8 * heads8, 1, v8), jnp.bfloat16, sharding=sh8),
+                S((n8 * k8, N_OUT), F8, sharding=sh8),
+                S((n8 * N_OUT,), jnp.float32, sharding=sh8),
+                S((n8,), jnp.int32, sharding=sh8),
+            )
+            mlir_k2 = exp_k2.mlir_module()
+            k2_export_ok = k2_export_ok and (
+                f"fp8_uvs_oproj_all_reduce_{expect_tag}_w_m{m_exp}_k2048_n6144"
+                in mlir_k2
+            )
+    result["tpu7x_export_k2_modes_ok"] = k2_export_ok
 
     sh16 = NamedSharding(mesh16, P(AXIS))
     m224_seen = False

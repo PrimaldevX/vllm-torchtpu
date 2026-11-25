@@ -632,6 +632,26 @@ def _merge_chunks(num_tokens: int) -> int:
     return chunks
 
 
+def _lse_ag_groups(chunks: int) -> int:
+    """How many equal LSE all-gather groups `_merge_chunked` runs across
+    `chunks` merge chunks when `_lse_gathered_once` is False
+    (`TPU_DCP_MERGE_LSE_AG_BY_PIECE`).
+
+    `0` (default) keeps one gather per merge chunk (`chunks` gathers). `1`
+    derives the group count from `TPU_DCP_MLA_MERGE_PIECES` (`2` equal groups
+    when `>= 2`, else `1` whole-bucket gather). `k >= 2` requests `k` equal
+    groups explicitly. Falls back to `chunks` when `groups >= chunks` or
+    `chunks % groups != 0`.
+    """
+    cfg = int(envs.TPU_DCP_MERGE_LSE_AG_BY_PIECE)
+    if cfg <= 0:
+        return chunks
+    groups = (2 if envs.TPU_DCP_MLA_MERGE_PIECES >= 2 else 1) if cfg == 1 else cfg
+    if 1 <= groups < chunks and chunks % groups == 0:
+        return groups
+    return chunks
+
+
 def _merge_chunked(
     output: torch.Tensor,
     lse: torch.Tensor,
@@ -658,23 +678,51 @@ def _merge_chunked(
         return _merge_chunked_lse_gathered(
             output, lse, group, chunks, rs_dtype, vspace=vspace
         )
-    if envs.TPU_DCP_MERGE_RS_BF16 or envs.TPU_DCP_MERGE_WEIGHTED_HM or vspace:
+    groups = _lse_ag_groups(chunks)
+    if (
+        envs.TPU_DCP_MERGE_RS_BF16
+        or envs.TPU_DCP_MERGE_WEIGHTED_HM
+        or vspace
+        or groups < chunks
+    ):
         # `cp_lse_ag_out_rs` op for op, except the scatter-sum's wire dtype
-        # (RS_BF16) and/or the heads-major operand (WEIGHTED_HM).
+        # (RS_BF16), the heads-major operand (WEIGHTED_HM), V-space fusion,
+        # and/or grouped LSE all-gathers across chunks (LSE_AG_BY_PIECE).
         lse_f32 = lse.to(torch.float32)
         gather_lse = _gather_lse_row_pairs if _lse_row_pairs(vspace) else _gather_lse
         pieces: list[torch.Tensor] = []
-        for c in range(chunks):
-            pieces.append(
-                _weighted_reduce_scatter(
-                    output[c * step : (c + 1) * step],
-                    lse_f32[c * step : (c + 1) * step],
-                    gather_lse(lse_f32[c * step : (c + 1) * step], group),
-                    group,
-                    rs_dtype,
-                    vspace=vspace,
+        if groups < chunks:
+            chunks_per_group = chunks // groups
+            group_step = chunks_per_group * step
+            for g in range(groups):
+                g_start = g * group_step
+                lses_group = gather_lse(
+                    lse_f32[g_start : g_start + group_step], group
                 )
-            )
+                for j in range(chunks_per_group):
+                    c = g * chunks_per_group + j
+                    pieces.append(
+                        _weighted_reduce_scatter(
+                            output[c * step : (c + 1) * step],
+                            lse_f32[c * step : (c + 1) * step],
+                            lses_group[:, j * step : (j + 1) * step],
+                            group,
+                            rs_dtype,
+                            vspace=vspace,
+                        )
+                    )
+        else:
+            for c in range(chunks):
+                pieces.append(
+                    _weighted_reduce_scatter(
+                        output[c * step : (c + 1) * step],
+                        lse_f32[c * step : (c + 1) * step],
+                        gather_lse(lse_f32[c * step : (c + 1) * step], group),
+                        group,
+                        rs_dtype,
+                        vspace=vspace,
+                    )
+                )
         return torch.cat(pieces, dim=0)
     pieces = [
         cp_lse_ag_out_rs(

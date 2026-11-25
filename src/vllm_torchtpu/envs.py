@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_CHUNKED_MIN_TOKENS: int = 1024
     TPU_DCP_MERGE_CHUNKED_LSE_AG: bool = False
     TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS: int = 0
+    TPU_DCP_MERGE_LSE_AG_BY_PIECE: int = 0
     TPU_DCP_MERGE_RS_BF16: int = 0
     TPU_DCP_MLA_SMALL_CHUNK_TOKENS: int = 16
     TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS: str = ""
@@ -919,6 +920,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS": env_int(
         "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", 0
+    ),
+    # On chunked-merge buckets above TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS,
+    # group LSE all-gathers across equal contiguous subsets of merge chunks
+    # instead of issuing one synchronous all-gather per merge chunk:
+    # 0 (default) = off (one gather per merge chunk);
+    # 1 = follow TPU_DCP_MLA_MERGE_PIECES (2 equal gathers when >= 2, else 1);
+    # k >= 2 = k equal gathers across the merge chunks (when chunks % k == 0).
+    # Each chunk receives the exact same f32 LSE slice (bit-identical).
+    "TPU_DCP_MERGE_LSE_AG_BY_PIECE": env_nonnegative_int(
+        "TPU_DCP_MERGE_LSE_AG_BY_PIECE", 0
     ),
     # The chunked merge's chunk count for the buckets that gather their lse
     # once (TPU_DCP_MERGE_CHUNKED_LSE_AG, <= ..._LSE_AG_MAX_TOKENS: c1k, c2k)

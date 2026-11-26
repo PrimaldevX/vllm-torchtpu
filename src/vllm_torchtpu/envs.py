@@ -150,6 +150,8 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_SPLIT_META: bool = True
     TPU_MOE_TP_DECODE_SHARED_META: bool = True
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
+    TPU_MOE_TP_DECODE_RS_PAIRS: int = 0
+    TPU_MOE_TP_DECODE_AR_WIRE: str = "bf16"
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     TPU_MOE_TP_DECODE_MAX_ROWS: int = 0
@@ -426,6 +428,8 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS: int = 48
     TPU_MOE_TP_DECODE_NVFP4_COMPACT: bool = False
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 64
+    TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS: int = 32
+    TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK: int = 2048
     TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
@@ -1373,9 +1377,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable the blockwise Pallas quantized matmul kernel for dense linears.
     "ENABLE_QUANTIZED_MATMUL_KERNEL": env_bool("ENABLE_QUANTIZED_MATMUL_KERNEL"),
     # Runtime block size for dense linear weight requantization.
-    "REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Runtime dtype for dense linear weight requantization.
     "REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
@@ -1389,9 +1395,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MOE_FUSED_EP_ENABLE_W4A8 use the kernel's smallest supported block.
     # Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically.
     # Other MoE paths retain their default, including explicit requantization.
-    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # When enabled (default: auto-on for FP4 MOE_REQUANTIZE_WEIGHT_DTYPE),
     # requantize each RoutedExperts layer's weights as soon as all of its
     # staged parameters land during checkpoint streaming, so FP8 expert weights
@@ -1667,11 +1675,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # what it reads from HBM itself; unconstrained, XLA can stage whole
     # weights into VMEM with a copy-start/-done right before the call (the
     # drafter's one-layer program: ~7 us/pass exposed). Same output bits.
-    "TPU_MOE_TP_DECODE_HBM_OPERANDS": lambda: os.getenv(
-        "TPU_MOE_TP_DECODE_HBM_OPERANDS", "drafter"
-    )
-    .strip()
-    .lower(),
+    "TPU_MOE_TP_DECODE_HBM_OPERANDS": lambda: (
+        os.getenv("TPU_MOE_TP_DECODE_HBM_OPERANDS", "drafter").strip().lower()
+    ),
     # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
     # exchange at least this many rows all-gather by chip pairs (0 = off; the
     # fold path stays flat). Each rank sends its summed chunk to the ranks of
@@ -1683,6 +1689,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same. Needs mesh indices 2i and 2i + 1 on one chip (checked at arming).
     # Kernel names gain -pairs_<rows>.
     "TPU_MOE_TP_DECODE_AG_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_AG_PAIRS", 0),
+    # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
+    # exchange at least this many rows (0 = off unless TPU_MOE_TP_DECODE_AR_WIRE
+    # selects a quantized wire alongside TPU_MOE_TP_DECODE_AG_PAIRS > 0) run a
+    # 2-stage chip-paired reduce-scatter: each chip's two cores sum their column
+    # chunks in f32 on-chip before exchanging only n / 2 - 1 chip sums over
+    # inter-chip ICI, halving inter-chip RS peers. Needs mesh indices 2i and
+    # 2i + 1 on one chip (checked at arming). Kernel names gain -rspairs_<rows>.
+    "TPU_MOE_TP_DECODE_RS_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_RS_PAIRS", 0),
+    # Stage-2 inter-chip reduce-scatter wire format of moe_tp_decode /
+    # moe_tp_decode_nvfp4 when chip-paired reduce-scatter is active: "bf16"
+    # (default: uses pairs RS only when TPU_MOE_TP_DECODE_RS_PAIRS > 0), "int16"
+    # (15-bit per-column scaled int16 + f32 scale header over ICI, avoiding
+    # intermediate bf16 pair rounding), or "int8" (per-column scaled int8 + f32
+    # scale header over ICI). Setting "int16" or "int8" when
+    # TPU_MOE_TP_DECODE_RS_PAIRS is 0 and TPU_MOE_TP_DECODE_AG_PAIRS > 0
+    # activates chip-paired RS from TPU_MOE_TP_DECODE_AG_PAIRS rows up.
+    "TPU_MOE_TP_DECODE_AR_WIRE": env_with_choices(
+        "TPU_MOE_TP_DECODE_AR_WIRE",
+        "bf16",
+        ["", "bf16", "int16", "int8"],
+        case_sensitive=False,
+    ),
     # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
     # exchange at least this many rows (0: none) exchange each column chunk
     # in lane-group pieces (3 at hidden 6144 over 16 ranks):
@@ -1857,9 +1885,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MLA_MASKED_DENSE_MAX_KV_LEN"
     ),
     # Most model length cap for TPU compile bucketing
-    "VLLM_TPU_MOST_MODEL_LEN": lambda: int(val)
-    if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None
-    else None,
+    "VLLM_TPU_MOST_MODEL_LEN": lambda: (
+        int(val) if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None else None
+    ),
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
@@ -2337,16 +2365,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).
-    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1")
-    .strip()
-    .lower()
-    not in ("0", "false", "off", "no"),
+    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: (
+        os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1").strip().lower()
+        not in ("0", "false", "off", "no")
+    ),
     # Pipelined double-buffered DMA staging in ragged_kv_cache_update and fused
     # query DMA layout in RPA v3.
-    "USE_RPA_PIPELINED_DMA_STAGING": lambda: env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_PIPELINED_DMA_STAGING")(),
-    "USE_PIPELINED_DMA_STAGING": lambda: env_bool("USE_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_RPA_PIPELINED_DMA_STAGING")(),
+    "USE_RPA_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_PIPELINED_DMA_STAGING")()
+    ),
+    "USE_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+    ),
     # Enables the block-major KV cache layout for Raiden offloading. Bundles all
     # attention layer fragments into a single contiguous array in HBM, collapsing
     # per-block transfers from F independent DMAs into a single hardware DMA.
@@ -3179,6 +3211,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the compact schedule. Default 64.
     "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", 64
+    ),
+    # With TPU_MOE_TP_DECODE_NVFP4_COMPACT: slab height per active expert pass
+    # (16 or 32; default 32). Setting 16 halves slab f32 register pressure and
+    # VMEM, running an extra 16-row slab trip only for experts with 17..32 rows
+    # (same output bits). Kernel names gain -cp16 when 16.
+    "TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS": (
+        lambda: (
+            v
+            if (v := env_int("TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS", 32)()) in (16, 32)
+            else (_ for _ in ()).throw(
+                ValueError(
+                    f"Invalid value '{v}' for TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS: "
+                    "valid options are 16 or 32."
+                )
+            )
+        )
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: output column chunk width of the
+    # routed w2 down-projection matmul (positive multiple of 128; default 2048;
+    # 1024 cuts vector-register spills in the 16-row compact slab schedule with
+    # bit-identical output).
+    "TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK", 2048
     ),
     # With USE_MOE_TP_DECODE_NVFP4_KERNEL: admit data-parallel expert-parallel
     # MoE layers (dp_size > 1, ep_size * tp_size == dp_size * attn_tp_size),

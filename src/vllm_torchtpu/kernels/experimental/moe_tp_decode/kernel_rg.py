@@ -124,6 +124,8 @@ def can_use_moe_tp_decode_rg(
     n_ranks: int,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
+    rs_pairs: int = 0,
+    ar_wire: str = "bf16",
 ) -> bool:
     """kernel.can_use_moe_tp_decode's checks for FP8 routed weights (this kernel
     needs more VMEM, so an incumbent refusal is ours too), then this kernel's
@@ -142,12 +144,17 @@ def can_use_moe_tp_decode_rg(
         return False
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
-    if 0 < ag_pairs <= m and n_ranks % 2 != 0:
+    if (0 < ag_pairs <= m or 0 < rs_pairs <= m) and n_ranks % 2 != 0:
         return False
     lane_groups = h // n_ranks // info.num_lanes
     if 0 < exchange_pieces <= m and lane_groups >= 2 and lane_groups > n_ranks:
         return False
-    spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
+    try:
+        spec = all_reduce.make_spec(
+            n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+        )
+    except ValueError:
+        return False
     return (
         _vmem_plan(
             m, h, kernel._i_chunk(i), scores.shape[1], shared_w2.shape[0], info, spec
@@ -166,6 +173,8 @@ def kernel_name(
     num_experts,
     pair_rows: int = 0,
     piece_rows: int = 0,
+    rs_pair_rows: int = 0,
+    wire: str = "bf16",
 ) -> str:
     name = (
         f"moe_tp_decode-rg{R_SLAB}-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -175,6 +184,12 @@ def kernel_name(
         name += "-sm"
     if num_experts != experts:
         name += f"-ne_{num_experts}"
+    if rs_pair_rows:
+        name += (
+            f"-rspairs_{rs_pair_rows}"
+            if wire == "bf16"
+            else f"-rspairs_{rs_pair_rows}_{wire}"
+        )
     if pair_rows:
         name += f"-pairs_{pair_rows}"
     if piece_rows:
@@ -608,6 +623,8 @@ def _kernel(
         "hbm_operands",
         "ag_pairs",
         "exchange_pieces",
+        "rs_pairs",
+        "ar_wire",
         "interpret",
     ),
 )
@@ -633,6 +650,8 @@ def moe_tp_decode_rg(
     hbm_operands: bool = False,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
+    rs_pairs: int = 0,
+    ar_wire: str = "bf16",
     interpret: bool = False,
 ):
     """kernel.moe_tp_decode's layer output at its fast schedule's bits.
@@ -649,7 +668,9 @@ def moe_tp_decode_rg(
     num_experts = scores.shape[1]
     shared_inter = shared_w2.shape[0]
     info = pltpu.get_tpu_info()
-    ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
+    ar_spec = all_reduce.make_spec(
+        n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+    )
     ic = kernel._i_chunk(i)
     plan = _vmem_plan(m, h, ic, num_experts, shared_inter, info, ar_spec)
     if plan is None:
@@ -757,5 +778,7 @@ def moe_tp_decode_rg(
             num_experts,
             ar_spec.pair_rows,
             ar_spec.piece_rows,
+            ar_spec.rs_pair_rows,
+            ar_spec.wire,
         ),
     )(*metas, x, scores, bias.reshape(1, e_pad), *weights)

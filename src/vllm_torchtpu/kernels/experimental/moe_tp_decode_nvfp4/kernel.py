@@ -142,20 +142,22 @@ def _rg_slots(m: int) -> int:
     return pl.cdiv(m // _GROUP, gb) * gb
 
 
-# compact: routed rows of one expert pass (one FP8 sublane tile; an expert
-# routed more rows takes the dense pass instead).
+# compact: slot-table capacity (default slab height; an expert routed more than
+# _COMPACT_ROWS rows takes the dense pass instead).
 _COMPACT_ROWS = 32
+_COMPACT_SLAB_CHOICES = (16, 32)
 # compact: VMEM the plan reserves for Mosaic's internal temporaries (routing,
 # quantization, shared expert, slot table, slab chains) besides 1/4 of the
 # fixed bytes; the ring slots are DMA targets read by loads and get none.
 _COMPACT_TEMP_MIN = 4 << 20
 
 
-def compact_fixed_rows(m: int) -> int:
+def compact_fixed_rows(m: int, compact_rows: int = _COMPACT_ROWS) -> int:
     """compact: slab rows gathered and scattered by straight-line code in the
-    pipelined block (the rest by a loop): ~2.5x the mean rows routed to one
-    expert at decode routing (m * topk / E, e.g. m / 32 for top-8 of 256)."""
-    return min(_COMPACT_ROWS, 8 if m <= 96 else 16)
+    pipelined block (the rest by a loop): ~2x-2.5x the mean rows routed to one
+    expert at decode routing (m * topk / E, e.g. m / 32 for top-8 of 256, keeping
+    8 rows through 128 tokens where P(n_e <= 8) >= 97.9%)."""
+    return min(compact_rows, 8 if m <= EXTENDED_ROW_BUCKETS[-1] else 16)
 
 
 def _compact_table_width(local_experts: int, lanes: int) -> int:
@@ -188,6 +190,7 @@ def _vmem_plan(
     row_gather: bool = False,
     compact: bool = False,
     local_experts: int = 0,
+    compact_rows: int = _COMPACT_ROWS,
 ):
     """(need_bytes, vmem_limit_bytes), or None if limit exceeds budget.
 
@@ -198,7 +201,18 @@ def _vmem_plan(
     """
     if compact:
         return _vmem_plan_compact(
-            m, h, i, b13, b2, num_experts, shared_inter, info, spec, nb, local_experts
+            m,
+            h,
+            i,
+            b13,
+            b2,
+            num_experts,
+            shared_inter,
+            info,
+            spec,
+            nb,
+            local_experts,
+            compact_rows=compact_rows,
         )
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
@@ -246,7 +260,18 @@ def _vmem_plan(
 
 
 def _vmem_plan_compact(
-    m, h, i, b13, b2, num_experts, shared_inter, info, spec, nb, local_experts
+    m,
+    h,
+    i,
+    b13,
+    b2,
+    num_experts,
+    shared_inter,
+    info,
+    spec,
+    nb,
+    local_experts,
+    compact_rows: int = _COMPACT_ROWS,
 ):
     """_vmem_plan of the compact schedule (one expert per slot): x's FP8
     values as f32, its block scales (lane k: block k), the routing table (each
@@ -260,7 +285,7 @@ def _vmem_plan_compact(
     e_pad = pl.cdiv(num_experts, lanes) * lanes
     f32, bf16, u32 = jnp.float32, jnp.bfloat16, jnp.uint32
     rows = m + _GROUP
-    r = _COMPACT_ROWS
+    r = compact_rows
     fixed = (
         2 * t((m, h), bf16)  # x in, out
         + t((m, e_pad), f32)  # scores
@@ -271,12 +296,12 @@ def _vmem_plan_compact(
         + t((1, h), f32)
         + t((rows, h), f32)  # xq: FP8 values as f32
         + t((rows, lanes), f32)  # xs: block k's scale in lane k
-        + t((m + compact_fixed_rows(m), h), f32)  # owner + dummy scatter rows
+        + t((m + compact_fixed_rows(m, r), h), f32)  # owner + dummy scatter rows
         + t((m, h), _shared_scratch_dtype(m))  # shared
         + t((rows, e_pad), f32)  # wtab
         + t((4, e_pad), jnp.int32)  # hits_v
         + t((m, h), FP8)  # sxq
-        + t((r + 1, _compact_table_width(local_experts, lanes)), jnp.int32)
+        + t((_COMPACT_ROWS + 1, _compact_table_width(local_experts, lanes)), jnp.int32)
         + 2 * t((r, h), f32)  # slab x, slab y
         + t((r, lanes), f32)  # slab scales
         + t((r, e_pad), f32)  # slab routing rows
@@ -309,6 +334,7 @@ def _select_vmem_plan(
     row_gather: bool = False,
     compact: bool = False,
     local_experts: int = 0,
+    compact_rows: int = _COMPACT_ROWS,
 ) -> tuple[int, int, int] | None:
     """Return ``(nb, need_bytes, vmem_limit_bytes)`` for the deepest ring in
     ``(4, 3, 2)`` that fits within the VMEM fraction, or ``None``."""
@@ -328,6 +354,7 @@ def _select_vmem_plan(
             row_gather=row_gather,
             compact=compact,
             local_experts=local_experts,
+            compact_rows=compact_rows,
         )
         if plan is not None:
             return nb, plan[0], plan[1]
@@ -348,8 +375,11 @@ def kernel_name(
     nb: int = _NUM_BUFFERS,
     pair_rows: int = 0,
     piece_rows: int = 0,
+    rs_pair_rows: int = 0,
+    wire: str = "bf16",
     row_gather: bool = False,
     compact: bool = False,
+    compact_rows: int = _COMPACT_ROWS,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -362,6 +392,12 @@ def kernel_name(
         name += "-sm"
     if num_experts is not None and num_experts != experts:
         name += f"-ne_{num_experts}"
+    if rs_pair_rows:
+        name += (
+            f"-rspairs_{rs_pair_rows}"
+            if wire == "bf16"
+            else f"-rspairs_{rs_pair_rows}_{wire}"
+        )
     if pair_rows:
         name += f"-pairs_{pair_rows}"
     if piece_rows:
@@ -369,7 +405,7 @@ def kernel_name(
     if fast:
         name += "-fast"
     if compact:
-        name += "-cp"
+        name += "-cp" if compact_rows == _COMPACT_ROWS else f"-cp{compact_rows}"
     elif row_gather:
         name += "-rg"
     return name
@@ -393,9 +429,12 @@ def can_use_moe_tp_decode_nvfp4(
     w2_n_chunk: int = _W2_N_CHUNK,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
+    rs_pairs: int = 0,
+    ar_wire: str = "bf16",
     row_buckets: tuple[int, ...] = ROW_BUCKETS,
     row_gather: bool = False,
     compact: bool = False,
+    compact_rows: int = _COMPACT_ROWS,
 ) -> bool:
     """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel
     (``row_gather``: its row-gathered schedule; ``compact``: its compact
@@ -404,6 +443,8 @@ def can_use_moe_tp_decode_nvfp4(
     if info.num_cores != 1 or not info.is_matmul_supported(FP8, FP8):
         return False
     if w2_n_chunk <= 0 or w2_n_chunk % info.num_lanes != 0:
+        return False
+    if compact and compact_rows not in _COMPACT_SLAB_CHOICES:
         return False
     if x.ndim != 2 or scores.ndim != 2 or bias.ndim != 1:
         return False
@@ -458,7 +499,9 @@ def can_use_moe_tp_decode_nvfp4(
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
     try:
-        spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
+        spec = all_reduce.make_spec(
+            n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+        )
     except ValueError:
         return False
     g = group_size(i, experts)
@@ -476,6 +519,7 @@ def can_use_moe_tp_decode_nvfp4(
         row_gather=row_gather,
         compact=compact,
         local_experts=experts,
+        compact_rows=compact_rows,
     )
     return plan is not None
 
@@ -640,12 +684,14 @@ def _compact_experts(
     dense_cols = lax.broadcasted_iota(jnp.int32, (m, wtab_ref.shape[1]), 1)
 
     def item(q):
-        """(local expert, slab rows, dense pass) of ring item q."""
+        """(local expert, first-slab rows, second-slab rows, dense) of item q."""
         e = active_clamped(q)
         n = tab_s_ref[n_row, e]
         live = q < count
-        cnt = jnp.where(jnp.logical_and(live, n <= r_slab), n, 0)
-        return e, cnt, jnp.logical_and(live, n > r_slab)
+        in_tab = jnp.logical_and(live, n <= n_row)
+        cnt1 = jnp.where(in_tab, jnp.minimum(n, r_slab), 0)
+        cnt2 = jnp.where(jnp.logical_and(in_tab, n > r_slab), n - r_slab, 0)
+        return e, cnt1, cnt2, jnp.logical_and(live, n > n_row)
 
     def copy_row(j, r):
         sx_ref[pl.ds(j, 1), :] = xq_ref[pl.ds(r, 1), :]
@@ -719,11 +765,10 @@ def _compact_experts(
         gather_rest(e, cnt)
         gather_fixed(e, cnt)
 
-    def issue(q, e, cnt):
-        """Item q's gate_up on its gathered slab; returns the finish's carry
-        (gate_up result, coefficients, expert, slab rows)."""
+    def issue_slot(slot, e, cnt):
+        """Gate_up on the gathered slab for `slot`; returns the finish carry."""
         acc = gate_up_rows(
-            q % nb,
+            slot,
             r_slab,
             lambda b: sx_ref[:, pl.ds(b * _Q_BLOCK, _Q_BLOCK)].astype(FP8),
             lambda b: sxs_ref[:, b : b + 1],
@@ -733,8 +778,13 @@ def _compact_experts(
         )
         return acc, jnp.where(slab_rows < cnt, coeff, 0.0), e, cnt
 
+    def issue(q, e, cnt):
+        """Item q's gate_up on its gathered slab; returns the finish's carry
+        (gate_up result, coefficients, expert, slab rows)."""
+        return issue_slot(q % nb, e, cnt)
+
     def start(q):
-        e, cnt, _ = item(q)
+        e, cnt, _, _ = item(q)
         gather(e, cnt)
         return issue(q, e, cnt)
 
@@ -753,6 +803,28 @@ def _compact_experts(
                 )
 
         finish_rows(q % nb, r_slab, acc, coeff, store)
+
+    def second_slab_pass(slot, e, cnt2):
+        """Second slab pass for an expert with r_slab < n_e <= n_row (e.g.
+        17..32 rows when r_slab == 16): reuses the dead slabs after step + 1's
+        issue and before slot refill."""
+        for j in range(r_slab):
+            copy_row(j, jnp.where(j < cnt2, tab_s_ref[r_slab + j, e], m))
+        acc2, coeff2, _, _ = issue_slot(slot, e, cnt2)
+
+        def store2(n0, width, y):
+            sy_ref[:, pl.ds(n0, width)] = y
+
+        finish_rows(slot, r_slab, acc2, coeff2, store2)
+
+        def scatter2(j, carry):
+            r = tab_s_ref[r_slab + j, e]
+            owner_ref[pl.ds(r, 1), :] = (
+                owner_ref[pl.ds(r, 1), :] + sy_ref[pl.ds(j, 1), :]
+            )
+            return carry
+
+        lax.fori_loop(0, cnt2, scatter2, 0)
 
     def dense_pass(slot, e):
         """The dense schedule's gate_up and finish of local expert e over all
@@ -775,11 +847,19 @@ def _compact_experts(
         finish_rows(slot, m, acc, coeff, store)
 
     def finish_tail(q, carry):
-        """After the pipelined block: the slab rows past fixed_rows, and the
-        dense pass of an expert routed more than R rows (zero or one trip)."""
+        """After the pipelined block: the slab rows past fixed_rows, an optional
+        second slab pass when r_slab < n_row, and the dense pass of an expert
+        routed more than n_row rows (zero or one trip each)."""
         _, _, e, cnt = carry
         scatter_rest(e, cnt)
-        _, _, dense = item(q)
+        _, _, cnt2, dense = item(q)
+        if r_slab < n_row:
+
+            def second_once(_, c):
+                second_slab_pass(q % nb, e, cnt2)
+                return c
+
+            lax.fori_loop(0, (cnt2 > 0).astype(jnp.int32), second_once, 0)
 
         def once(_, c):
             dense_pass(q % nb, e)
@@ -793,7 +873,7 @@ def _compact_experts(
         additions that need them) come back while the next gate_up's weights
         are pushed, and the next expert's SiLU and row scales overlap its own
         down weights' pushes in the following step."""
-        e1, cnt1, _ = item(step + 1)
+        e1, cnt1, _, _ = item(step + 1)
         gather(e1, cnt1)
         finish_slab(step, carry)
         nxt = issue(step + 1, e1, cnt1)
@@ -1296,7 +1376,7 @@ def _kernel(
             transfers=transfers,
             fast=fast,
             w2_n_chunk=w2_n_chunk,
-            fixed_rows=compact_fixed_rows(m),
+            fixed_rows=compact_fixed_rows(m, sx_ref.shape[0]),
         )
         _stage_partial(owner_ref, shared_ref, out_ref, n_valid, routed_scale)
         all_reduce.epilogue_staged(ar_spec, rank, n_valid, out_ref, ar_scr)
@@ -1470,8 +1550,11 @@ def _kernel(
         "w2_n_chunk",
         "ag_pairs",
         "exchange_pieces",
+        "rs_pairs",
+        "ar_wire",
         "row_gather",
         "compact",
+        "compact_rows",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -1499,8 +1582,11 @@ def moe_tp_decode_nvfp4(
     w2_n_chunk: int = _W2_N_CHUNK,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
+    rs_pairs: int = 0,
+    ar_wire: str = "bf16",
     row_gather: bool = False,
     compact: bool = False,
+    compact_rows: int = _COMPACT_ROWS,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
@@ -1511,6 +1597,9 @@ def moe_tp_decode_nvfp4(
     TPU_MOE_TP_DECODE_NVFP4_COMPACT; one expert per ring slot, takes
     precedence over row_gather), the same output bits for finite routed
     weights and scales.
+    compact_rows: slab height (16 or 32; default 32) for the compact schedule.
+    rs_pairs / ar_wire: 2-stage chip-paired reduce-scatter row threshold and
+    inter-chip Stage-2 wire format ("bf16", "int16", or "int8").
     """
     if not exact_in_bf16(routed_scale):
         raise ValueError(f"routed_scale {routed_scale!r} is not exact in bf16")
@@ -1528,11 +1617,17 @@ def moe_tp_decode_nvfp4(
             f"{info.num_lanes}"
         )
     row_gather = row_gather and not compact
+    if compact and compact_rows not in _COMPACT_SLAB_CHOICES:
+        raise ValueError(
+            f"compact_rows must be one of {_COMPACT_SLAB_CHOICES}, got {compact_rows}"
+        )
     if (row_gather or compact) and m % _GROUP:
         raise ValueError(
             f"row_gather / compact need a multiple of {_GROUP} rows, got {m}"
         )
-    ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
+    ar_spec = all_reduce.make_spec(
+        n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+    )
     g = group_size(i, experts)
     if compact and (g != 1 or b13 > info.num_lanes):
         raise ValueError(
@@ -1553,6 +1648,7 @@ def moe_tp_decode_nvfp4(
         row_gather=row_gather,
         compact=compact,
         local_experts=experts,
+        compact_rows=compact_rows,
     )
     if plan is None:
         raise ValueError(
@@ -1568,7 +1664,7 @@ def moe_tp_decode_nvfp4(
     # rows, and the block scales are lane-packed, block k in lane k).
     rows = m + _GROUP if row_gather or compact else m
     if compact:
-        owner_rows = m + compact_fixed_rows(m)
+        owner_rows = m + compact_fixed_rows(m, compact_rows)
         xq_scr = pltpu.VMEM((rows, h), jnp.float32)
         xs_scr = pltpu.VMEM((rows, lanes), jnp.float32)
     else:
@@ -1582,10 +1678,10 @@ def moe_tp_decode_nvfp4(
             pltpu.VMEM(tab_shape, jnp.int32),  # slot table
             pltpu.SMEM(tab_shape, jnp.int32),
             pltpu.SemaphoreType.DMA((1,)),
-            pltpu.VMEM((_COMPACT_ROWS, h), jnp.float32),  # slab: x
-            pltpu.VMEM((_COMPACT_ROWS, lanes), jnp.float32),  # slab: scales
-            pltpu.VMEM((_COMPACT_ROWS, e_pad), jnp.float32),  # slab: routing
-            pltpu.VMEM((_COMPACT_ROWS, h), jnp.float32),  # slab: results
+            pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: x
+            pltpu.VMEM((compact_rows, lanes), jnp.float32),  # slab: scales
+            pltpu.VMEM((compact_rows, e_pad), jnp.float32),  # slab: routing
+            pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: results
         ]
     elif row_gather:
         sched_scratch = [
@@ -1703,8 +1799,11 @@ def moe_tp_decode_nvfp4(
             nb=nb,
             pair_rows=ar_spec.pair_rows,
             piece_rows=ar_spec.piece_rows,
+            rs_pair_rows=ar_spec.rs_pair_rows,
+            wire=ar_spec.wire,
             row_gather=row_gather,
             compact=compact,
+            compact_rows=compact_rows,
         ),
     )(
         *metas,

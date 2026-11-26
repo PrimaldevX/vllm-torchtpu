@@ -3069,10 +3069,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of round-tripping through HBM. Bit-identical.
     "TPU_PREFILL_FUSED_QB_ABSORB": env_bool("TPU_PREFILL_FUSED_QB_ABSORB"),
     # With TPU_PREFILL_FUSED_QB_ABSORB on sparse DCP MLA layers with query
-    # replication (non-TurboQuant KV cache): emit flat 2D absorbed q_nope
-    # ([T, H * kv_lora_rank]) and 128-lane q_pe ([T, H * 128]) directly from
-    # fused_qb_absorb (512-row tiles, no in-kernel 3D einshape) and stage them
-    # per 16-token step inside sparse_ragged_paged_attention with zero HBM
+    # replication (FP8 and turboquant_4bit_nc KV caches): emit flat 2D absorbed
+    # q_nope ([T, H * kv_lora_rank]) and 128-lane q_pe ([T, H * 128]) directly
+    # from fused_qb_absorb (512-row tiles, no in-kernel 3D einshape) and stage
+    # them per 16-token step inside sparse_ragged_paged_attention with zero HBM
     # 2D->3D relayout copies. Bit-identical.
     "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q": env_bool(
         "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", default=False

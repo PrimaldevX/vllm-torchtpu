@@ -840,8 +840,12 @@ def mla_attention(
 
 
 def _tq_rotate(x: jax.Array, tables: tq.TQTables) -> jax.Array:
-    """`x @ H` over the last (latent) dim, in `x`'s dtype (`H` is symmetric)."""
-    return tq.rotate(x, jnp.asarray(tables.hadamard)).astype(x.dtype)
+    """`x @ H` over the latent dim, in `x`'s dtype (`H` is symmetric)."""
+    h = jnp.asarray(tables.hadamard)
+    if x.ndim == 2 and x.shape[-1] != h.shape[0]:
+        x3 = x.reshape(x.shape[0], -1, h.shape[0])
+        return tq.rotate(x3, h).astype(x.dtype).reshape(x.shape)
+    return tq.rotate(x, h).astype(x.dtype)
 
 
 def _tq_pack_sparse_mla_latent(
@@ -1358,7 +1362,8 @@ def sparse_mla_attention_dcp(
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
     Args:
-      ql_nope, q_pe: replicated queries, `[num_tokens, num_heads, *]`.
+      ql_nope, q_pe: replicated queries, `[num_tokens, num_heads, *]` or flat
+        2D `[num_tokens, num_heads * *]` when `q_rope_table` is supplied.
       kv_c_normed, k_pe: this step's latents, replicated and identical on every
         rank; the write mask, not the data, is what differs per rank.
       kv_cache_nope, kv_cache_rope: this rank's position shards.
@@ -1371,7 +1376,8 @@ def sparse_mla_attention_dcp(
         ordinals, resolved per rank exactly as on the indexer side.
       dcp_size, interleave_size: the shard layout.
       q_rope_table: TPU_MLA_DECODE_PROLOGUE. `q_pe` is then the raw, un-roped
-        q head view `[num_tokens, num_heads, 256]` and this the per-token f32
+        q head view (`[num_tokens, num_heads, 256|128]` or flat 2D
+        `[num_tokens, num_heads * (256|128)]`) and this the per-token f32
         `[num_tokens, 2, 128]` rope table (`sparse_ragged_paged_attention`):
         the kernel ropes q_pe in VMEM, and on decode buckets also owns the lse
         sentinel. Requires TPU_MLA_SPARSE_SPLIT_Q.

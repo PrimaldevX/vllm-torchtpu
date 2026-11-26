@@ -2708,7 +2708,9 @@ def _attention_kernel(
     def load_q_pe_128(bq_sem_idx, batch_idx):
         assert split_q and bq_pe_x2_ref is not None
         if q_rope:
-            if q128 or pe_narrow:
+            if bq_pe_stage_ref is not None:
+                raw = bq_pe_stage_ref.at[batch_idx][...]
+            elif q128 or pe_narrow:
                 raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
             else:
                 raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][:, 128:Q_ROPE_HEAD_DIM]
@@ -3723,6 +3725,7 @@ def _attention_kernel(
                     rows=rows,
                     store_out=store_out,
                     load_q_pe=load_q_pe_128 if split_q else None,
+                    bq_stage_ref=bq_stage_ref,
                     fuse_qk=True if turboquant_fuse_qk else None,
                 )
                 return
@@ -4445,7 +4448,6 @@ def sparse_ragged_paged_attention(
         q.ndim == 2
         and q_rope_table is not None
         and q_pe is not None
-        and not turboquant
         and send_world == 0
         and send_exchange is None
     )
@@ -5404,15 +5406,25 @@ def sparse_attention_chunk(
         if q_arg.ndim == 2:
             q_sublane_tile = 8 * get_dtype_packing(q_arg.dtype)
             if (
-                out_piece is not None
+                (
+                    out_piece is not None
+                    or (
+                        start_pos == 0
+                        and end_pos == q_arg.shape[0]
+                        and return_lse
+                        and not lse_fill
+                    )
+                )
                 and not small_chunk
                 and send_world == 0
                 and send_exchange is None
-                and not turboquant
                 and q_arg.shape[0] % q_sublane_tile == 0
                 and batch_size % q_sublane_tile == 0
                 and start_pos % q_sublane_tile == 0
                 and num_q_heads % 8 == 0
+                and (
+                    num_q_heads <= q_sublane_tile or num_q_heads % q_sublane_tile == 0
+                )
             ):
                 q_flat = True
             else:
@@ -5808,7 +5820,7 @@ def sparse_attention_chunk(
                 ),
                 input_output_aliases=(
                     piece_aliases
-                    if out_piece is not None or out_vmem
+                    if out_piece is not None or out_vmem or q_flat
                     else {num_prefetch: 0, lse_operand: 1}
                     if lse_fill and send_recv_in is not None
                     else {num_prefetch: 0}

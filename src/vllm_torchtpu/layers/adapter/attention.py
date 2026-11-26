@@ -223,12 +223,16 @@ def fused_qb_flat_q_enabled(layer: Any) -> bool:
     if not envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q:
         return False
     cache_dtype = getattr(layer, "kv_cache_dtype", None)
-    if turboquant.is_turboquant_kv_cache_dtype(cache_dtype):
+    if (
+        turboquant.is_turboquant_kv_cache_dtype(cache_dtype)
+        and str(cache_dtype).lower().strip() not in turboquant.MLA_TURBOQUANT_PRESETS
+    ):
         logger.warning_once(
-            "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q is ignored on the TurboQuant "
-            "KV cache (kv_cache_dtype=%s): its sparse MLA kernel takes the "
-            "per-head 3-D q.",
+            "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q is ignored on unsupported "
+            "TurboQuant MLA KV cache (kv_cache_dtype=%s); supported MLA "
+            "presets: %s.",
             cache_dtype,
+            turboquant.MLA_TURBOQUANT_PRESETS,
         )
         return False
     return True
@@ -3135,17 +3139,40 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 layer.kv_cache_quantized_dtype, k_pe, value=None, k_scale=k_scale
             )
 
+        is_backbone = vllm_compilation_backends.model_tag == "backbone"
+        send_op = getattr(layer, "sparse_mla_dcp_send_op", None)
+        use_send_op = (
+            topk_indices is not None
+            and self.dcp_size > 1
+            and bool(q_rope_table)
+            and send_op is not None
+            # The send buffer is the latent partial; W_UV-before-merge
+            # (upstream #1931) needs it projected first.
+            and not uv_first
+            and _cp_mla_attention.send_layout_applies(
+                ql_nope.shape[0],
+                attn_heads,
+                layer.kv_lora_rank,
+                ql_nope.dtype,
+                is_backbone,
+            )
+        )
+        tq_mla_ok = (
+            not self._is_turboquant(layer)
+            or str(getattr(layer, "kv_cache_dtype", "")).lower().strip()
+            in turboquant.MLA_TURBOQUANT_PRESETS
+        )
         keep_flat_q = (
             topk_indices is not None
             and self.dcp_size > 1
             and use_qrep
             and bool(q_rope_table)
             and envs.TPU_MLA_SPARSE_SPLIT_Q
-            and not self._is_turboquant(layer)
+            and tq_mla_ok
         )
         ql_nope_flat = (
             ql_nope
-            if (ql_nope.ndim == 2 and keep_flat_q)
+            if (ql_nope.ndim == 2 and keep_flat_q and not use_send_op)
             else ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
         )
         if q_pe.ndim == 2 and keep_flat_q:
@@ -3192,22 +3219,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 # `topk_indices` here is not global positions: the DCP indexer
                 # already resolved each token's global top-k into this rank's
                 # own local cache indices, `-1` where it owns nothing.
-                is_backbone = vllm_compilation_backends.model_tag == "backbone"
-                send_op = getattr(layer, "sparse_mla_dcp_send_op", None)
-                if (
-                    q_rope_table
-                    and send_op is not None
-                    # The send buffer is the latent partial; W_UV-before-merge
-                    # (upstream #1931) needs it projected first.
-                    and not uv_first
-                    and _cp_mla_attention.send_layout_applies(
-                        ql_nope_dcp.shape[0],
-                        attn_heads,
-                        layer.kv_lora_rank,
-                        ql_nope_dcp.dtype,
-                        is_backbone,
-                    )
-                ):
+                if use_send_op:
                     fused_op = getattr(layer, "sparse_mla_dcp_fused_op", None)
                     if (
                         fused_op is not None

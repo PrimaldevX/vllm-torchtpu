@@ -405,6 +405,7 @@ if TYPE_CHECKING:
     TPU_MOE_PREFILL_GATHER_ONCE: bool = False
     TPU_MOE_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_MOE_PREFILL_COMBINE_SCATTER: bool = False
+    TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE: bool = False
     TPU_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_PREFILL_LATENT_NORMS_LOCAL: bool = False
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
@@ -3070,6 +3071,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # links work beside the combine. Bitwise the combine followed by the rotated
     # reduce-scatter.
     "TPU_MOE_PREFILL_COMBINE_SCATTER": env_bool("TPU_MOE_PREFILL_COMBINE_SCATTER"),
+    # With TPU_MOE_PREFILL_COMBINE_SCATTER: pack live local routes per token so
+    # combine_scatter only DMAs and accumulates owned EP routes plus the shared
+    # expert instead of reading zero-weight dummy rows for unowned EP slots.
+    "TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE": env_bool(
+        "TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE"
+    ),
     # With TPU_PREFILL_SEQ_PARALLEL on a 2x2x2 slice of 2-core chips: o_proj's
     # reduce-scatter and the latents' all-gather run as rotated
     # halving-doubling by remote DMAs (kernels/experimental/

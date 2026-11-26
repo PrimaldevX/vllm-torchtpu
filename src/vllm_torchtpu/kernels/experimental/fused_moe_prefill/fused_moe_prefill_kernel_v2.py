@@ -1763,6 +1763,7 @@ def combine(
     rank=None,
     rs_table=None,
     cs_table=None,
+    live=None,
 ):
     """Each token's sum of its slab rows times their coefficients, over the
     cores: all-reduced, or with `scatter` this core's rows only, one
@@ -1786,14 +1787,25 @@ def combine(
     for c in range(chunks):
         rows = slice(c * chunk, (c + 1) * chunk)
         if fused:
-            y = combine_scatter.combine_scatter(
-                slab,
-                coeff[rows],
-                slab_row[rows],
-                rank,
-                jnp.asarray(cs_table),
-                axis=axis_name,
-            )
+            if live is not None:
+                y = combine_scatter.combine_scatter_sparse(
+                    slab,
+                    coeff[rows],
+                    slab_row[rows],
+                    live[rows],
+                    rank,
+                    jnp.asarray(cs_table),
+                    axis=axis_name,
+                )
+            else:
+                y = combine_scatter.combine_scatter(
+                    slab,
+                    coeff[rows],
+                    slab_row[rows],
+                    rank,
+                    jnp.asarray(cs_table),
+                    axis=axis_name,
+                )
             if outs:
                 y, _ = lax.optimization_barrier((y, outs[-1]))
             outs.append(y)
@@ -2040,9 +2052,16 @@ def fused_moe_prefill(
     slab_row = jnp.where(route_valid, slab_row, shared_row)
     slab_row = jnp.concatenate([slab_row, shared_row], 1)
     coeff = jnp.concatenate([coeff, gate], 1)
+    live = (
+        jnp.concatenate([route_valid, jnp.ones((tokens, 1), dtype=jnp.bool_)], 1)
+        if envs.TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE and expert_start is not None
+        else None
+    )
     if core_major:
         ranks = lax.axis_size(axis_name)
         slab_row, coeff = in_token_order(slab_row, ranks), in_token_order(coeff, ranks)
+        if live is not None:
+            live = in_token_order(live, ranks)
     return combine(
         out,
         slab_row,
@@ -2053,6 +2072,7 @@ def fused_moe_prefill(
         rank=rank,
         rs_table=rs_table,
         cs_table=cs_table,
+        live=live,
     )
 
 

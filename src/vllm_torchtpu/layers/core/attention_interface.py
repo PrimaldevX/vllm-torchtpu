@@ -1876,6 +1876,10 @@ def sparse_mla_attention_dcp(
                 if topk_idx.shape[0] <= envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS
                 else 0
             ),
+            q_vmem=bool(
+                envs.TPU_DCP_MLA_Q_VMEM_MAX_TOKENS > 0
+                and topk_idx.shape[0] <= envs.TPU_DCP_MLA_Q_VMEM_MAX_TOKENS
+            ),
             out_pieces_order=envs.TPU_DCP_MLA_PIECE_ORDER,
             turboquant=use_tq,
             # TPU_SPARSE_MLA_TQ_PIPELINE: prefill / mixed buckets only.

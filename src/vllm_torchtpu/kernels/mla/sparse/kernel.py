@@ -4082,6 +4082,7 @@ def prepare_outputs(
         "packed_rope",
         "packed_gather",
         "out_vmem",
+        "q_vmem",
         "gather_window_cache",
         "out_pieces_order",
         "turboquant",
@@ -4149,6 +4150,7 @@ def sparse_ragged_paged_attention(
     packed_rope: bool = False,
     packed_gather: bool = False,
     out_vmem: int = 0,
+    q_vmem: bool = False,
     gather_window_cache: bool = False,
     out_pieces_order: str = "barrier",
     turboquant: bool = False,
@@ -4972,6 +4974,7 @@ def sparse_ragged_paged_attention(
             packed_rope=packed_rope,
             packed_gather=packed_gather and group_tab is not None,
             out_vmem=out_vmem,
+            q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
@@ -5205,6 +5208,7 @@ def sparse_attention_chunk(
     packed_rope: bool = False,
     packed_gather: bool = False,
     out_vmem: int = 0,
+    q_vmem: bool = False,
     gather_window_cache: bool = False,
     order_dep: jax.Array | None = None,
     turboquant: bool = False,
@@ -5706,7 +5710,7 @@ def sparse_attention_chunk(
         if send_exchange is not None:
             scope_name += "-xa2a"
         if out_vmem:
-            scope_name += "-ov"
+            scope_name += "-ov-qv" if q_vmem else "-ov"
         if turboquant:
             scope_name += "-tqp" if turboquant_pipeline else "-tq"
             if turboquant_fuse_qk:
@@ -5875,8 +5879,9 @@ def sparse_attention_chunk(
                 for x, r in zip(operands, roles)
             ]
         if out_vmem:
+            unpinned = ("lse", "q", "q_pe") if q_vmem else ("lse",)
             operands = [
-                x if r == "lse" else pltpu.with_memory_space_constraint(x, pltpu.HBM)
+                x if r in unpinned else pltpu.with_memory_space_constraint(x, pltpu.HBM)
                 for x, r in zip(operands, roles)
             ]
         return kernel(*scalar_prefetches, *operands)

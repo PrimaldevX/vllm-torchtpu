@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     TPU_MLA_FUSED_XCHG_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MIB: int = 32
+    TPU_DCP_MLA_Q_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE: str = ""
     TPU_SMALL_COLL_HBM_OPERAND: bool = True
     TPU_DCP_MERGE_CHUNKED_SMALL: int = 2
@@ -437,6 +438,7 @@ if TYPE_CHECKING:
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
     TPU_FUSED_OPROJ_AR_WIRE: str = "bf16"
+    TPU_FUSED_OPROJ_AR_FAST_PAIRS: bool = False
     TPU_SMALL_ALL_GATHER_CHIP_PAIRS: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
@@ -885,6 +887,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefetches it may run under the call). The kernel's scratch is ~13 MiB
     # at T = 64; 32 is the pinned fused small all-to-all calls' limit.
     "TPU_DCP_MLA_OUT_VMEM_MIB": env_int("TPU_DCP_MLA_OUT_VMEM_MIB", 32),
+    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: leave `q` and `q_pe` unpinned
+    # (instead of forcing them to HBM) on single-chunk decode calls up to this
+    # many tokens so VMEM producers like `fused_qb_absorb` feed attention
+    # directly from VMEM without a VMEM->HBM->VMEM round-trip. 0 = off.
+    "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS", 0
+    ),
     # Single-kernel TensorCore online-LSE DCP combine (`small_collectives/
     # dcp_lse_combine.py`) for backbone decode/mixed buckets supported by
     # `online_lse_combine_supported`: "" / "0" = off (default),
@@ -3296,6 +3305,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "bf16",
         ["", "bf16", "int16", "int8"],
         case_sensitive=False,
+    ),
+    # With TPU_FUSED_OPROJ_AR and chip-paired RS (TPU_FUSED_OPROJ_AR_CHIP_PAIRS
+    # or TPU_FUSED_OPROJ_AR_WIRE != "bf16"): pipeline per-chunk Stage-0 mate
+    # transfers directly into Stage-2 inter-chip RS during o_proj waves, keep
+    # the local chip's pair sum in f32 without local quant/DMA/dequant, and
+    # land AllGather directly into o_ref.
+    "TPU_FUSED_OPROJ_AR_FAST_PAIRS": env_bool(
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS", default=False
     ),
     # Run the DCP indexer's small_all_gather in 2-stage chip-paired mode on
     # meshes of >= 4 even cores (adjacent rank pairs on the same chip), halving

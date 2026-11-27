@@ -117,6 +117,7 @@ def _kernel(
     use_pairs=False,
     use_ag_pairs=False,
     wire="bf16",
+    fast_pairs=False,
     lane_axis=None,
     has_lane=False,
 ):
@@ -206,6 +207,197 @@ def _kernel(
 
     def chunk(j):
         return o_ref.at[:, pl.ds(j * own, own)]
+
+    if use_pairs and fast_pairs:
+        (mates, chip_sums, send0, recv0, slices, red, rs_send,
+         rs_recv, ag_send, ag_recv) = ex_refs  # fmt: skip
+        chips = n // 2
+        parity = jax.lax.rem(me, 2)
+        chip = jax.lax.div(me, 2)
+        mate = jax.lax.bitwise_xor(me, 1)
+        mine = parity * chips + chip
+        q_wire_dtype = (
+            jnp.int16 if wire == "int16" else (jnp.int8 if wire == "int8" else None)
+        )
+        hdr_rows = Q16_HEADER_ROWS if wire == "int16" else Q8_HEADER_ROWS
+        q_max_wire = jnp.float32(32767.0 if wire == "int16" else 127.0)
+        m_pad = (
+            ((m_rows + hdr_rows - 1) // hdr_rows) * hdr_rows
+            if wire != "bf16"
+            else m_rows
+        )
+
+        def push_mate_chunk_fp(o):
+            @pl.when(parity != jnp.int32(o // chips))
+            def _():
+                pltpu.make_async_remote_copy(
+                    src_ref=chunk(o),
+                    dst_ref=mates.at[o % chips],
+                    send_sem=send0,
+                    recv_sem=recv0.at[o % chips],
+                    device_id=peer_id(mate),
+                    device_id_type=MESH,
+                ).start()
+
+        def pack_and_send_rs(p, k):
+            """Wait mate's chunk k, form chip pair sum, and launch inter-chip RS
+            into receiver k's slot `(k - chip) % chips - 1` (k != chip)."""
+            m_k = mates.at[k]
+            pltpu.make_async_copy(m_k, m_k, recv0.at[k]).wait()
+            pair_f32 = o_ref[
+                :, pl.ds((p * chips + k) * own, own)
+            ].astype(jnp.float32) + mates[k].astype(jnp.float32)
+            if wire == "bf16":
+                chip_sums[k] = pair_f32.astype(chip_sums.dtype)
+            else:
+                assert q_wire_dtype is not None
+                amax = jnp.max(jnp.abs(pair_f32), axis=0, keepdims=True)
+                s_c = jnp.where(
+                    amax == 0,
+                    jnp.float32(1.0),
+                    amax * (jnp.float32(1.0) / q_max_wire),
+                )
+                q_c = jnp.clip(
+                    jnp.rint(pair_f32 * (jnp.float32(1.0) / s_c)),
+                    -q_max_wire,
+                    q_max_wire,
+                ).astype(q_wire_dtype)
+                if m_pad > m_rows:
+                    q_c = jnp.pad(q_c, ((0, m_pad - m_rows), (0, 0)))
+                cs_k = chip_sums.at[k]
+                cs_k[pl.ds(0, hdr_rows), :] = pltpu.bitcast(
+                    jnp.broadcast_to(s_c, (8, own)), q_wire_dtype
+                )
+                cs_k[pl.ds(hdr_rows, m_pad), :] = q_c
+            s_idx = jax.lax.rem(jnp.int32(k) - chip + chips, chips) - 1
+            pltpu.make_async_remote_copy(
+                src_ref=chip_sums.at[k],
+                dst_ref=slices.at[s_idx],
+                send_sem=rs_send,
+                recv_sem=rs_recv,
+                device_id=peer_id(2 * k + p),
+                device_id_type=MESH,
+            ).start()
+
+        wave_of = owner_waves(n, o_ref.shape[1], t) if waves else None
+        # Schedule remote Stage-2 RS for chunk k one o_proj tile after its
+        # owner completes so mate's on-chip DMA overlaps the next matmul tile.
+        early_rs: list[list[list[int]]] = [[[] for _ in range(n_tiles)] for _ in range(2)]
+        late_rs: list[list[int]] = [[], []]
+        if wave_of is not None:
+            tile_of = [0] * n
+            for tile_j, owners in enumerate(wave_of):
+                for o in owners:
+                    tile_of[o] = tile_j
+            for p in range(2):
+                for k in range(chips):
+                    tj = tile_of[p * chips + k]
+                    if tj + 1 < n_tiles:
+                        early_rs[p][tj + 1].append(k)
+                    else:
+                        late_rs[p].append(k)
+        else:
+            for p in range(2):
+                late_rs[p] = list(range(chips))
+
+        for j in range(n_tiles):
+            copy(j).wait()
+            y = jax.lax.dot_general(
+                xq_ref[...], wbuf[j % nbuf], dn, preferred_element_type=jnp.float32
+            )
+            if j == 0:
+                ws_copy.wait()
+            cols = slice(j * t, (j + 1) * t)
+            o_ref[:, cols] = (y * xs_ref[...] * ws_vmem[:, cols]).astype(o_ref.dtype)
+            if j + nbuf < n_tiles:
+                copy(j + nbuf).start()
+            if wave_of is not None:
+                if j == 0:
+                    pl.semaphore_wait(bsem, n)
+                for o in wave_of[j]:
+                    push_mate_chunk_fp(o)
+                for p in range(2):
+                    if early_rs[p][j]:
+                        @pl.when(parity == p)
+                        def _(p=p, ks=early_rs[p][j]):
+                            for k in ks:
+                                @pl.when(jnp.int32(k) != chip)
+                                def _(p=p, k=k):
+                                    pack_and_send_rs(p, k)
+        if wave_of is None:
+            pl.semaphore_wait(bsem, n)
+            for o in range(n):
+                push_mate_chunk_fp(o)
+
+        for p in range(2):
+            if late_rs[p]:
+                @pl.when(parity == p)
+                def _(p=p, ks=late_rs[p]):
+                    for k in ks:
+                        @pl.when(jnp.int32(k) != chip)
+                        def _(p=p, k=k):
+                            pack_and_send_rs(p, k)
+
+        # Own chip's pair sum stays in f32 (no local quant/DMA/dequant) while
+        # all chips - 1 inter-chip RS DMAs are already in flight.
+        m_own = mates.at[chip]
+        pltpu.make_async_copy(m_own, m_own, recv0.at[chip]).wait()
+        own_o = o_ref.at[:, pl.ds(pl.multiple_of(mine * own, LANES), own)]
+        acc = own_o[...].astype(jnp.float32) + mates[chip].astype(jnp.float32)
+        if wire == "bf16":
+            acc = acc.astype(x_ref.dtype).astype(jnp.float32)
+
+        # Drain Stage-0 send before AG writes directly into o_ref.
+        pltpu.make_async_copy(mates, mates, send0).wait()
+        pltpu.make_async_copy(slices, slices, rs_recv).wait()
+        if wire == "bf16":
+            for c_idx in range(chips - 1):
+                acc = acc + slices[c_idx].astype(jnp.float32)
+        else:
+            def dequant_remote(c_idx):
+                sl_c = slices.at[c_idx]
+                s_c = pltpu.bitcast(
+                    sl_c[pl.ds(0, hdr_rows), :], jnp.float32
+                )[0:1, :]
+                q_c = sl_c[pl.ds(hdr_rows, m_pad), :][:m_rows, :]
+                return q_c.astype(jnp.float32) * s_c
+
+            for c_idx in range(chips - 1):
+                acc = acc + dequant_remote(c_idx)
+        red_val = acc.astype(red.dtype)
+        red[...] = red_val
+        own_o[...] = red_val
+
+        def o_slot(c_id):
+            return o_ref.at[:, pl.ds(pl.multiple_of(c_id * own, LANES), own)]
+
+        def send_o_chunk(src, c_id, to):
+            pltpu.make_async_remote_copy(
+                src_ref=src,
+                dst_ref=o_slot(c_id),
+                send_sem=ag_send,
+                recv_sem=ag_recv.at[c_id],
+                device_id=peer_id(to),
+                device_id_type=MESH,
+            ).start()
+
+        def land_o_chunk(c_id):
+            view = o_slot(c_id)
+            pltpu.make_async_copy(view, view, ag_recv.at[c_id]).wait()
+
+        for step in range(1, chips):
+            send_o_chunk(red, mine, 2 * jax.lax.rem(chip + step, chips) + parity)
+        send_o_chunk(red, mine, mate)
+        for step in range(1, chips):
+            c_id = parity * chips + jax.lax.rem(chip + chips - step, chips)
+            land_o_chunk(c_id)
+            send_o_chunk(o_slot(c_id), c_id, mate)
+        for i in range(chips):
+            land_o_chunk((1 - parity) * chips + i)
+        pltpu.make_async_copy(slices, slices, rs_send).wait()
+        ag_drain = o_ref.at[:, pl.ds(0, (n - 1) * own)]
+        pltpu.make_async_copy(ag_drain, ag_drain, ag_send).wait()
+        return
 
     if use_pairs:
         (mates, chip_sums, send0, recv0, slices, gathered, red, rs_send,
@@ -496,6 +688,7 @@ def _build(
     use_pairs=False,
     use_ag_pairs=False,
     wire="bf16",
+    fast_pairs=False,
 ):
     """`uv` = (heads, latent width, latent dtype, W_UV dtype, scaled): the kernel
     takes the latent [m, heads * latent width] and W_UV [heads, latent width,
@@ -513,7 +706,29 @@ def _build(
         pltpu.VMEM((1, n_out), jnp.float32),  # weight scale
         pltpu.SemaphoreType.DMA,
     ]
-    if use_pairs:
+    if use_pairs and fast_pairs:
+        chips = num_cores // 2
+        if wire == "bf16":
+            cs_shape, cs_dtype = (chips, m, own), x_dtype
+        else:
+            cs_dtype = jnp.int16 if wire == "int16" else jnp.int8
+            hdr_rows = Q16_HEADER_ROWS if wire == "int16" else Q8_HEADER_ROWS
+            m_pad = ((m + hdr_rows - 1) // hdr_rows) * hdr_rows
+            cs_shape = (chips, hdr_rows + m_pad, own)
+        remote_shape = (chips - 1, *cs_shape[1:])
+        scratch += [
+            pltpu.VMEM((chips, m, own), x_dtype),  # mate's chunks
+            pltpu.VMEM(cs_shape, cs_dtype),  # chip pair sums
+            pltpu.SemaphoreType.DMA,  # mate send
+            pltpu.SemaphoreType.DMA((chips,)),  # mate receive per chunk
+            pltpu.VMEM(remote_shape, cs_dtype),  # remote chip-sum RS slices
+            pltpu.VMEM((m, own), x_dtype),  # my summed chunk
+            pltpu.SemaphoreType.DMA,  # reduce-scatter send
+            pltpu.SemaphoreType.DMA,  # reduce-scatter receive
+            pltpu.SemaphoreType.DMA,  # all-gather send
+            pltpu.SemaphoreType.DMA((num_cores,)),  # all-gather receive per chunk
+        ]
+    elif use_pairs:
         chips = num_cores // 2
         if wire == "bf16":
             cs_shape, cs_dtype = (chips, m, own), x_dtype
@@ -587,6 +802,7 @@ def _build(
         use_pairs=use_pairs,
         use_ag_pairs=use_ag_pairs,
         wire=wire,
+        fast_pairs=fast_pairs,
         lane_axis=lane_axis,
         has_lane=has_lane,
     )
@@ -599,6 +815,8 @@ def _build(
     uv_tag = ("uvs_" if uv_scaled else "uv_") if uv else ""
     if use_pairs:
         pairs_tag = "_pairs" if wire == "bf16" else f"_pairs_{wire}"
+        if fast_pairs:
+            pairs_tag += "_fp"
     elif use_ag_pairs:
         pairs_tag = "_agpairs"
     else:
@@ -653,6 +871,7 @@ def fp8_matmul_all_reduce_stacked(
     pair_rows=0,
     ag_pair_rows=0,
     wire="bf16",
+    fast_pairs=False,
     max_m=MAX_M,
     limit_m=LIMIT_M,
 ):
@@ -692,6 +911,7 @@ def fp8_matmul_all_reduce_stacked(
         use_pairs,
         use_ag_pairs,
         eff_wire,
+        bool(fast_pairs) and use_pairs,
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     if has_lane:
@@ -723,6 +943,7 @@ def fp8_matmul_all_reduce(
     pair_rows=0,
     ag_pair_rows=0,
     wire="bf16",
+    fast_pairs=False,
     max_m=MAX_M,
     limit_m=LIMIT_M,
 ):
@@ -741,6 +962,7 @@ def fp8_matmul_all_reduce(
         pair_rows=pair_rows,
         ag_pair_rows=ag_pair_rows,
         wire=wire,
+        fast_pairs=fast_pairs,
         max_m=max_m,
         limit_m=limit_m,
     )
@@ -818,7 +1040,7 @@ def _call_uv_scaled_lane_constrained(
 def fp8_uv_matmul_all_reduce(
     x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype,
     lane_axis=None, lane=None, w_uv_scale=None, waves=False, pair_rows=0,
-    ag_pair_rows=0, wire="bf16", max_m=MAX_M, limit_m=LIMIT_M,
+    ag_pair_rows=0, wire="bf16", fast_pairs=False, max_m=MAX_M, limit_m=LIMIT_M,
 ):  # fmt: skip
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
     with v = the per-head bmm of x_lat [m, heads * latent] and w_uv [heads, latent,
@@ -867,6 +1089,7 @@ def fp8_uv_matmul_all_reduce(
         use_pairs,
         use_ag_pairs,
         eff_wire,
+        bool(fast_pairs) and use_pairs,
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     if scaled:

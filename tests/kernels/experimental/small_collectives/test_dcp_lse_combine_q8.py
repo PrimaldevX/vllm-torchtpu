@@ -203,6 +203,76 @@ def test_envs_wire_choices(monkeypatch):
         _ = envs.TPU_DCP_ONLINE_LSE_COMBINE_WIRE
 
 
+def test_envs_fast_pairs_flag(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS", raising=False)
+    assert not envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS
+    monkeypatch.setenv("TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS", "1")
+    assert envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS
+    monkeypatch.setenv("TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS", "0")
+    assert not envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS
+
+
+def test_fast_pairs_vmem_and_tpu7x_export():
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    for tokens in (48, 64, 80, 96):
+        base_bytes = comb._single_pass_vmem_bytes(
+            tokens, 64, 8, 512, "pairs", wire="int8", fast_pairs=False
+        )
+        fp_bytes = comb._single_pass_vmem_bytes(
+            tokens, 64, 8, 512, "pairs", wire="int8", fast_pairs=True
+        )
+        assert fp_bytes < base_bytes
+
+    S = jax.ShapeDtypeStruct
+    for world, tokens, max_sp in ((8, 64, 128), (16, 192, 224)):
+        mesh = AbstractMesh(
+            (world,),
+            ("d",),
+            abstract_device=AbstractDevice(
+                device_kind="TPU7x", num_cores=2, platform="tpu"
+            ),
+        )
+        sh = NamedSharding(mesh, P("d"))
+        sh_rep = NamedSharding(mesh, P())
+        with jax.sharding.use_abstract_mesh(mesh):
+            for wire in ("int8", "bf16"):
+                fn = jax.jit(
+                    jax.shard_map(
+                        lambda p, ls, rk, lv, _w=wire, _world=world, _msp=max_sp: (
+                            comb.dcp_online_lse_combine(
+                                p,
+                                ls,
+                                num_cores=_world,
+                                axis="d",
+                                rank=rk,
+                                live_tokens=lv,
+                                mode="pairs",
+                                out_vmem=True,
+                                max_single_pass_tokens=_msp,
+                                wire=_w,
+                                fast_pairs=True,
+                            )
+                        ),
+                        mesh=mesh,
+                        in_specs=(P("d"), P("d"), P("d"), P()),
+                        out_specs=P("d"),
+                        check_vma=False,
+                    )
+                )
+                exp = jax.export.export(fn, platforms=["tpu"])(
+                    S((world * tokens, 64, 512), jnp.bfloat16, sharding=sh),
+                    S((world * tokens, 64), jnp.float32, sharding=sh),
+                    S((world, 1), jnp.int32, sharding=sh),
+                    S((1,), jnp.int32, sharding=sh_rep),
+                )
+                mlir = exp.mlir_module()
+                assert "tpu_custom_call" in mlir and "_fp" in mlir
+
+
 def test_interpret_int8_wire_exact_vs_oracle_and_race_free(worker_results):
     cases = worker_results["int8"]
     assert len(cases) >= len(TOKEN_BUCKETS) + 2
@@ -217,6 +287,14 @@ def test_interpret_int8_wire_exact_vs_oracle_and_race_free(worker_results):
             continue
         assert case["rel_l2"] < 2e-2, (key, case)
         assert case["cos"] > 0.9998, (key, case)
+
+
+def test_interpret_fast_pairs_bitwise_identical_and_race_free(worker_results):
+    fp_cases = worker_results["fast_pairs"]
+    assert len(fp_cases) >= 4
+    for key, case in sorted(fp_cases.items()):
+        assert not case["races_found"], (key, case)
+        assert case["bitwise_identical"], (key, case)
 
 
 def test_interpret_bf16_wire_unchanged(worker_results):
@@ -251,7 +329,7 @@ def _worker_main():
     mesh = Mesh(np.asarray(devices), ("d",))
     spec = P("d")
 
-    def run(part, lse, live, wire, ranks=None):
+    def run(part, lse, live, wire, ranks=None, fast_pairs=False):
         _, tokens, heads, vdim = part.shape
         local = heads // WORLD
         p_in = jax.device_put(
@@ -279,6 +357,7 @@ def _worker_main():
                 out_vmem=True,
                 max_single_pass_tokens=128,
                 wire=wire,
+                fast_pairs=fast_pairs,
             )
 
         fn = jax.jit(
@@ -397,13 +476,13 @@ def _worker_main():
                 <= bound[:, :eff]
             )
         )
-        return m, ref64
+        return m, ref64, got
 
-    int8_cases, bf16_cases = {}, {}
+    int8_cases, bf16_cases, fp_cases = {}, {}, {}
     for idx, tokens in enumerate(TOKEN_BUCKETS):
         live = tokens - 3
         part, lse = _make_inputs(WORLD, tokens, LOCAL, VDIM, live=live, seed=700 + idx)
-        m, ref64 = eval_int8_case(part, lse, live)
+        m, ref64, got_i8 = eval_int8_case(part, lse, live)
         int8_cases[f"t{tokens}_int8"] = m
 
         got_b, races_b = run(part, lse, live, "bf16")
@@ -418,16 +497,49 @@ def _worker_main():
         )
         bf16_cases[f"t{tokens}_bf16"] = mb
 
+        if tokens in (32, 64, 80):
+            got_fp_i8, races_fp_i8 = run(part, lse, live, "int8", fast_pairs=True)
+            fp_cases[f"t{tokens}_int8_fp"] = {
+                "races_found": races_fp_i8,
+                "bitwise_identical": bool(
+                    np.array_equal(
+                        got_fp_i8.astype(jnp.bfloat16).view(np.int16),
+                        got_i8.astype(jnp.bfloat16).view(np.int16),
+                    )
+                ),
+            }
+            if tokens == 64:
+                got_fp_b, races_fp_b = run(part, lse, live, "bf16", fast_pairs=True)
+                fp_cases[f"t{tokens}_bf16_fp"] = {
+                    "races_found": races_fp_b,
+                    "bitwise_identical": bool(
+                        np.array_equal(
+                            got_fp_b.astype(jnp.bfloat16).view(np.int16),
+                            got_b.astype(jnp.bfloat16).view(np.int16),
+                        )
+                    ),
+                }
+
     # local=1 with live_tokens on 96 tokens (part_rows=96, testing 32-row DMA step
     # alignment when step_tokens * local = 48 is not a multiple of 32).
     part_l1, lse_l1 = _make_inputs(WORLD, 96, 1, 256, live=37, seed=811)
-    m_l1, _ = eval_int8_case(part_l1, lse_l1, 37)
+    m_l1, _, got_l1 = eval_int8_case(part_l1, lse_l1, 37)
     int8_cases["t96_l1_d256_int8"] = m_l1
+    got_l1_fp, races_l1_fp = run(part_l1, lse_l1, 37, "int8", fast_pairs=True)
+    fp_cases["t96_l1_d256_int8_fp"] = {
+        "races_found": races_l1_fp,
+        "bitwise_identical": bool(
+            np.array_equal(
+                got_l1_fp.astype(jnp.bfloat16).view(np.int16),
+                got_l1.astype(jnp.bfloat16).view(np.int16),
+            )
+        ),
+    }
 
     # Outlier channels (a latent that is not Hadamard-rotated): still exact vs
     # the oracle and within the int8 bound, at a larger relative error.
     part, lse = _make_inputs(WORLD, 80, LOCAL, VDIM, live=None, seed=901, heavy=True)
-    m_heavy, _ = eval_int8_case(part, lse, None)
+    m_heavy, _, _ = eval_int8_case(part, lse, None)
     int8_cases["t80_int8_heavy"] = m_heavy
 
     # Positive control: swapping ranks 0 and 1 must break the oracle match.
@@ -439,7 +551,12 @@ def _worker_main():
     print(
         "RESULT "
         + json.dumps(
-            {"int8": int8_cases, "bf16": bf16_cases, "wrong_rank": {"matches_oracle": wrong}}
+            {
+                "int8": int8_cases,
+                "bf16": bf16_cases,
+                "fast_pairs": fp_cases,
+                "wrong_rank": {"matches_oracle": wrong},
+            }
         ),
         flush=True,
     )

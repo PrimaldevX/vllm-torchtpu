@@ -443,6 +443,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_WIRE: str = "bf16"
+    TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS: bool = False
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
@@ -3340,6 +3341,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "bf16",
         ["", "bf16", "int8"],
         case_sensitive=False,
+    ),
+    # Pipelined pairs schedule for TPU_DCP_ONLINE_LSE_COMBINE: overlaps the
+    # entry barrier with LSE header and initial mate-block packing, staggers
+    # intra-chip mate DMAs against Stage-1 merge/inter-chip pushes, quantizes
+    # int8 wire tiles directly in VREGs (dropping the chunk_f32 VMEM buffer),
+    # batches scale-header transposes, and compacts own-chip VMEM scratch when
+    # local heads are 8-sublane aligned. Bit-identical to the default pairs
+    # schedule. Default off.
+    "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS": env_bool(
+        "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS", default=False
     ),
     # Use the token-major 3D Pallas fused_project_uv kernel inside
     # project_uv_heads when TPU_DCP_MLA_UV_BEFORE_MERGE projects partials

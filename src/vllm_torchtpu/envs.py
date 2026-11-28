@@ -415,6 +415,7 @@ if TYPE_CHECKING:
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
+    TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
     TPU_MTP_EH_PROJ_TP: bool = False
     TPU_MTP_ONEHOT_AR: bool = True
     TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: int = 0
@@ -449,6 +450,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
     TPU_FUSED_PROJECT_UV: bool = True
     TPU_FUSED_VSPACE_WEIGHTED_HM: bool = True
+    TPU_FUSED_VSPACE_FAST: int = 0
 
 
 def _positive_int_list(env_name: str) -> list[int]:
@@ -3140,6 +3142,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS": env_int(
         "TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS", 2048
     ),
+    # Pipelined schedule for rotated_collectives.matmul_reduce_scatter: overlaps
+    # the entry barrier with the first mate-bound projection, interleaves
+    # Stage-0 mate transfers with Stage-1 own projections and eager inter-chip
+    # halving-doubling phases across all axes, starts HBM output drain per part
+    # as slot 0 finishes, and uses 256-col matmul tiles for >=256 rows.
+    # Bit-identical to the default schedule. Default off.
+    "TPU_PREFILL_FUSED_OPROJ_RS_FAST": env_bool(
+        "TPU_PREFILL_FUSED_OPROJ_RS_FAST", default=False
+    ),
     # RMSNorm (and fused add + RMSNorm) on >= MIN_TOKENS rows of a >= MIN_HIDDEN
     # residual stream runs as one Pallas pass (layers/adapter/rmsnorm.py) instead of
     # XLA's reduce + re-read apply. Decode-sized batches are unchanged. Residual
@@ -3362,6 +3373,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FUSED_VSPACE_WEIGHTED_HM": env_bool(
         "TPU_FUSED_VSPACE_WEIGHTED_HM", default=True
     ),
+    # Optimized lowering for fused_vspace_weighted_hm (bit-identical):
+    # 0 = baseline (stack outs); 1 = direct per-head out_ref[sub] write and
+    # scalar zero in where; 2 = 1 + 128-token sub-tiling inside block_t=256.
+    "TPU_FUSED_VSPACE_FAST": env_nonnegative_int("TPU_FUSED_VSPACE_FAST", 0),
 }
 
 

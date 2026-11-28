@@ -768,6 +768,7 @@ def matmul_reduce_scatter(
     *,
     axis,
     dict_ids=True,
+    fast=False,
     interpret=None,
     name=None,
 ):
@@ -799,8 +800,14 @@ def matmul_reduce_scatter(
     r = T // cores
     W = H // nsub
     RC = 16
-    CC = 512 if W % 512 == 0 else LANES
+    if fast and r >= 256 and W % 256 == 0:
+        CC = 256
+    else:
+        CC = 512 if W % 512 == 0 else LANES
     top_k = phases - 1
+    # Slot visitation order that fires every inter-chip phase as early as its
+    # inputs are ready so k=top_k..0 all overlap with remaining matmuls.
+    fast_order = (7, 6, 3, 5, 2, 4, 1, 0) if cores == 16 else (3, 2, 1, 0)
 
     def slot(buf, j, s):
         return buf.at[j * slots + s]
@@ -875,14 +882,75 @@ def matmul_reduce_scatter(
             lax.fori_loop(0, W // CC, cols, 0)
 
         mate = at(spec.mate)
-        _barrier(
-            [mate] + [at(spec.partner + k) for k in range(phases)], axis, dict_ids
-        )
+        peers = [mate] + [at(spec.partner + k) for k in range(phases)]
 
         def remote(src, dst, s, rv, p):
             pltpu.make_async_remote_copy(
                 src, dst, s, rv, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
             ).start()
+
+        if fast:
+            # Overlap entry barrier signals with the very first mate-bound
+            # projection before any remote DMA writes into a peer's `buf`.
+            bsem = pltpu.get_barrier_semaphore()
+            for p in peers:
+                pl.semaphore_signal(
+                    bsem, 1, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+                )
+            first_i = fast_order[0]
+            project(stage.at[0], at(spec.rs_to_mate + first_i), 0)
+            pl.semaphore_wait(bsem, len(peers))
+
+            n = 0
+            done_k = 0
+            outs = []
+            for step_idx, i in enumerate(fast_order):
+                # Stage 0: send all parts of slot `i` to mate.
+                for j in range(nsub):
+                    if not (step_idx == 0 and j == 0):
+                        project(stage.at[n], at(spec.rs_to_mate + j * chips + i), j)
+                    remote(
+                        stage.at[n],
+                        slot(buf, j, i),
+                        msend,
+                        recv.at[j * slots + i],
+                        mate,
+                    )
+                    n += 1
+                # Stage 1 + eager inter-chip halving-doubling for slot `i`.
+                for j in range(nsub):
+                    project(tmp.at[done_k % 2], at(spec.rs_own + j * chips + i), j)
+                    _wait(slot(buf, j, i), recv.at[j * slots + i])
+                    add_into(slot(buf, j, i), tmp.at[done_k % 2])
+                    done_k += 1
+                    for k in spec.phase_ks:
+                        if (i >> k) & 1:
+                            dst = spec.base[k] + i - (1 << k)
+                            remote(
+                                slot(buf, j, i),
+                                slot(buf, j, dst),
+                                send,
+                                recv.at[j * slots + dst],
+                                at(spec.partner + j * phases + k),
+                            )
+                            break
+                        s = spec.base[k] + i
+                        _wait(slot(buf, j, s), recv.at[j * slots + s])
+                        add_into(slot(buf, j, i), slot(buf, j, s))
+                    if i == 0:
+                        c = pltpu.make_async_copy(
+                            slot(buf, j, 0), o_ref.at[:, pl.ds(j * W, W)], osem
+                        )
+                        c.start()
+                        outs.append(c)
+
+            _wait(stage, msend)
+            _wait(buf.at[pl.ds(0, (chips - 1) * nsub)], send)
+            for c in outs:
+                c.wait()
+            return
+
+        _barrier(peers, axis, dict_ids)
 
         n = 0
         for i in spec.mate_order:
@@ -938,6 +1006,7 @@ def matmul_reduce_scatter(
 
     need = _matmul_reduce_scatter_vmem(T, K, H, cores=cores)
     kw = {"interpret": interpret} if interpret is not None else {}
+    suffix = "_fp" if fast else ""
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((r, H), jnp.bfloat16),
@@ -963,7 +1032,7 @@ def matmul_reduce_scatter(
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=min(max(32 << 20, need + (8 << 20)), 64 << 20),
         ),
-        name=name or f"rotated_matmul_reduce_scatter_c{cores}_t{T}_k{K}_h{H}",
+        name=name or f"rotated_matmul_reduce_scatter_c{cores}_t{T}_k{K}_h{H}{suffix}",
         **kw,
     )(
         rank.reshape(1).astype(jnp.int32),
@@ -976,7 +1045,7 @@ def matmul_reduce_scatter(
 
 
 def matmul_reduce_scatter_chunks(
-    x_q, x_scale, w_q, w_s, rank, table, *, axis, chunk, dict_ids=True
+    x_q, x_scale, w_q, w_s, rank, table, *, axis, chunk, dict_ids=True, fast=False
 ):
     """One matmul_reduce_scatter per `chunk`-row chunk of the core's quantized
     activations, the outputs in chunk order: the per-chunk reduce-scatter of
@@ -991,6 +1060,7 @@ def matmul_reduce_scatter_chunks(
             table,
             axis=axis,
             dict_ids=dict_ids,
+            fast=fast,
         )
         for c in range(x_q.shape[0] // chunk)
     ]

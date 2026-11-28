@@ -222,6 +222,7 @@ BASE_KERNEL_CASES = [
     "all_gather",
     "all_gather_many_chunks",
     "matmul_reduce_scatter",
+    "matmul_reduce_scatter_fast",
     "row_all_gather_fp8",
     "row_all_gather_bf16",
 ]
@@ -383,13 +384,16 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
 
     def projection(r, x_q, x_s, w_q, w_s):
         fused = rc.matmul_reduce_scatter(x_q, x_s, w_q, w_s, r, rs_table, axis=AXIS)
+        fused_fast = rc.matmul_reduce_scatter(
+            x_q, x_s, w_q, w_s, r, rs_table, axis=AXIS, fast=True
+        )
         y = jnp.dot(x_q.astype(jnp.float32), w_q.astype(jnp.float32))
         partial = (y * x_s * w_s).astype(jnp.bfloat16)
-        return fused, rc.reduce_scatter(partial, r, rs_table, axis=AXIS)
+        return fused, fused_fast, rc.reduce_scatter(partial, r, rs_table, axis=AXIS)
 
     w_q = np.broadcast_to(_ints(rng, 3, (256, h_small), F8), (cores, 256, h_small))
     w_s = np.broadcast_to(2.0 ** rng.integers(-4, 1, h_small), (cores, h_small))
-    (fused, separate), races = run(
+    (fused, fused_fast, separate), races = run(
         projection,
         _ints(rng, 3, (cores, t_one, 256), F8),
         (2.0 ** rng.integers(-4, 1, (cores, t_one, 1))).astype(np.float32),
@@ -397,6 +401,9 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
         w_s.astype(np.float32),
     )
     result[f"{prefix}matmul_reduce_scatter"] = _checked(fused, races, separate)
+    result[f"{prefix}matmul_reduce_scatter_fast"] = _checked(
+        fused_fast, races, fused
+    )
     return result
 
 

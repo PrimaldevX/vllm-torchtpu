@@ -577,7 +577,15 @@ def fused_projection_fn(mesh, places):
             return rotated_scatter_rows(partial, rank, table, axis)
         x_q, x_scale = quantize_tensor(x, w_q.dtype)
         return rotated_collectives.matmul_reduce_scatter_chunks(
-            x_q, x_scale, w_q, w_s, rank, jnp.asarray(table), axis=axis, chunk=chunk
+            x_q,
+            x_scale,
+            w_q,
+            w_s,
+            rank,
+            jnp.asarray(table),
+            axis=axis,
+            chunk=chunk,
+            fast=bool(envs.TPU_PREFILL_FUSED_OPROJ_RS_FAST),
         )
 
     specs = (P(axis), P(axis), P(axis), P(axis))

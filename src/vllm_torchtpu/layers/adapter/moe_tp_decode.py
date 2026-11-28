@@ -997,7 +997,11 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
                 x_q.shape, x_q.dtype, cores=n_ranks
             ):
                 x_q = row_all_gather.all_gather(
-                    x_q, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis
+                    x_q,
+                    rank.reshape(1),
+                    jnp.asarray(rotated[0]),
+                    axis=axis,
+                    vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
                 )
             else:
                 x_q = lax.all_gather(x_q, axis, axis=0, tiled=True)
@@ -1083,7 +1087,12 @@ def _ep_rotated_gather(
             chunk, meta_pad.shape[1], meta_pad.dtype, cores=cores
         ):
             gq, gmeta = rotated_collectives.all_gather_many_chunks(
-                (x_q, meta_pad), rank, jnp.asarray(ag_table), axis=axis, chunk=chunk
+                (x_q, meta_pad),
+                rank,
+                jnp.asarray(ag_table),
+                axis=axis,
+                chunk=chunk,
+                vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
             )
             gr_u16 = gmeta[:, : r_u16.shape[1]].reshape(n, routes.shape[1], 2)
             gs_u16 = gmeta[:, r_u16.shape[1] : r_u16.shape[1] + blocks]
@@ -1108,7 +1117,12 @@ def _ep_rotated_gather(
         chunk, r_pad.shape[1], r_pad.dtype, cores=cores
     ):
         gx, gr_pad = rotated_collectives.all_gather_many_chunks(
-            (x, r_pad), rank, jnp.asarray(ag_table), axis=axis, chunk=chunk
+            (x, r_pad),
+            rank,
+            jnp.asarray(ag_table),
+            axis=axis,
+            chunk=chunk,
+            vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
         )
         gr_u16 = gr_pad[:, : r_u16.shape[1]].reshape(n, routes.shape[1], 2)
         return gx, lax.bitcast_convert_type(gr_u16, jnp.int32)

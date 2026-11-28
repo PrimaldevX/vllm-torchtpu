@@ -1669,8 +1669,14 @@ def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None):
             *y.shape, cores=rotated_collectives.cores_of_table(rs_table)
         )
     ):
+        from vllm_torchtpu import envs
+
         return rotated_collectives.reduce_scatter(
-            y, rank, jnp.asarray(rs_table), axis=axis_name
+            y,
+            rank,
+            jnp.asarray(rs_table),
+            axis=axis_name,
+            fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
         )
     return lax.psum_scatter(y, axis_name, scatter_dimension=0, tiled=True)
 
@@ -1698,8 +1704,15 @@ def rotated_scatter_rows(x, rank, table, axis_name):
         or not cores
     ):
         return scatter_rows(x, axis_name)
+    from vllm_torchtpu import envs
+
     return rotated_collectives.reduce_scatter_chunks(
-        x, rank, jnp.asarray(table), axis=axis_name, chunk=chunk
+        x,
+        rank,
+        jnp.asarray(table),
+        axis=axis_name,
+        chunk=chunk,
+        fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
     )
 
 
@@ -1718,8 +1731,15 @@ def rotated_gather_rows(x, rank, table, axis_name):
         or not cores
     ):
         return gather_rows(x, axis_name)
+    from vllm_torchtpu import envs
+
     return rotated_collectives.all_gather_chunks(
-        x, rank, jnp.asarray(table), axis=axis_name, chunk=chunk
+        x,
+        rank,
+        jnp.asarray(table),
+        axis=axis_name,
+        chunk=chunk,
+        vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
     )
 
 
@@ -1730,6 +1750,8 @@ def rotated_gather_words(w, rank, table, axis_name):
     rows of 128 lanes, padded with zero words to a multiple of 16 rows and
     with zero columns to the kernel's narrowest width; the receiver drops the
     padding. The same words, copied."""
+    from vllm_torchtpu import envs
+
     spec = rotated_collectives.spec_for_table(table)
     ranks = lax.axis_size(axis_name)
     chunk = w.shape[0] // token_chunks(w.shape[0] * ranks)
@@ -1739,12 +1761,13 @@ def rotated_gather_words(w, rank, table, axis_name):
     packed_rows = -(-words // tile) * 16
     width = spec.nsub * lanes
     table = jnp.asarray(table)
+    use_vmem = bool(envs.TPU_PREFILL_ROTATED_AG_VMEM)
 
     def call(c):
         flat = jnp.pad(c.reshape(-1), (0, packed_rows * lanes - words))
         packed = jnp.pad(flat.reshape(packed_rows, lanes), ((0, 0), (0, width - lanes)))
         (out,) = rotated_collectives.all_gather_many(
-            (packed,), rank, table, axis=axis_name
+            (packed,), rank, table, axis=axis_name, vmem=use_vmem
         )
         out = out[:, :lanes].reshape(ranks, packed_rows * lanes)[:, :words]
         return out.reshape(ranks * chunk, w.shape[1])

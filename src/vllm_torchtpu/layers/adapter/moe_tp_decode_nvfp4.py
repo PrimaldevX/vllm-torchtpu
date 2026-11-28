@@ -935,7 +935,11 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
                     x_q.shape, x_q.dtype, cores=n_ranks
                 ):
                     x_q = fp8_decode.row_all_gather.all_gather(
-                        x_q, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis
+                        x_q,
+                        rank.reshape(1),
+                        jnp.asarray(rotated[0]),
+                        axis=axis,
+                        vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
                     )
                 else:
                     x_q = jax.lax.all_gather(x_q, axis, axis=0, tiled=True)
@@ -981,7 +985,11 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
                 x.shape, x.dtype, cores=n_ranks
             ):
                 gx = fp8_decode.row_all_gather.all_gather(
-                    x, rank.reshape(1), jnp.asarray(rotated[0]), axis=axis
+                    x,
+                    rank.reshape(1),
+                    jnp.asarray(rotated[0]),
+                    axis=axis,
+                    vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
                 )
             else:
                 gx = jax.lax.all_gather(x, axis, axis=0, tiled=True)

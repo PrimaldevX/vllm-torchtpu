@@ -108,7 +108,12 @@ def _rotated_gather(x, rank, table, axis, ranks):
     if not rotated_collectives.all_gather_supports(chunk, x.shape[1], cores=ranks):
         return gather_rows(x, axis)
     return rotated_collectives.all_gather_chunks(
-        x, rank, jnp.asarray(table), axis=axis, chunk=chunk
+        x,
+        rank,
+        jnp.asarray(table),
+        axis=axis,
+        chunk=chunk,
+        vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
     )
 
 
@@ -216,7 +221,12 @@ def quantized_gather_fn(mesh, places, projections: int = 1):
         q_q, q_scale = quantize_tensor(q, weights[0][0].dtype)
         block = padded([rest, _bf16_parts(q_scale)], rows)
         gathered_q, block = rotated_collectives.all_gather_many_chunks(
-            (q_q, block), rank, jnp.asarray(table), axis=axis, chunk=chunk
+            (q_q, block),
+            rank,
+            jnp.asarray(table),
+            axis=axis,
+            chunk=chunk,
+            vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
         )
         scale = _from_bf16_parts(block[:, rest_width : rest_width + 2])
         if chunk < rows:
@@ -368,7 +378,12 @@ def quantized_gather_absorb_fn(
             q_q, q_scale = quantize_tensor(q, w_qb.dtype)
             block = padded([rest, _bf16_parts(q_scale)], rows)
             gathered_q, block = rotated_collectives.all_gather_many_chunks(
-                (q_q, block), rank, jnp.asarray(table), axis=axis, chunk=chunk
+                (q_q, block),
+                rank,
+                jnp.asarray(table),
+                axis=axis,
+                chunk=chunk,
+                vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
             )
             scale = _from_bf16_parts(block[:, rest_width : rest_width + 2])
             if chunk < rows:

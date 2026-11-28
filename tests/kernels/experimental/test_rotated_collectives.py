@@ -218,13 +218,18 @@ def on_16_devices():
 
 BASE_KERNEL_CASES = [
     "reduce_scatter",
+    "reduce_scatter_fast",
     "reduce_scatter_chunks",
     "all_gather",
+    "all_gather_vmem",
     "all_gather_many_chunks",
+    "all_gather_many_chunks_vmem",
     "matmul_reduce_scatter",
     "matmul_reduce_scatter_fast",
     "row_all_gather_fp8",
+    "row_all_gather_fp8_vmem",
     "row_all_gather_bf16",
+    "row_all_gather_bf16_vmem",
 ]
 KERNEL_CASES = [
     *BASE_KERNEL_CASES,
@@ -343,6 +348,16 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
         *run(lambda r, x: rc.reduce_scatter(x, r, rs_table, axis=AXIS), x),
         _exact_scatter(x, 1, cores=cores),
     )
+    # Bit-for-bit equality on arbitrary random bf16 (non-integer rounding too!).
+    x_rand = rng.standard_normal((cores, t_one, h_small)).astype(jnp.bfloat16)
+    (rs_ref, rs_fast), rs_races = run(
+        lambda r, x: (
+            rc.reduce_scatter(x, r, rs_table, axis=AXIS),
+            rc.reduce_scatter(x, r, rs_table, axis=AXIS, fast=True),
+        ),
+        x_rand,
+    )
+    result[f"{prefix}reduce_scatter_fast"] = _checked(rs_fast, rs_races, rs_ref)
     rotated = jnp.roll(rs_table, rc.TABLE_WIDTH)
     out, _ = run(lambda r, x: rc.reduce_scatter(x, r, rotated, axis=AXIS), x)
     result[f"{prefix}rotated_rows"] = dict(
@@ -360,25 +375,53 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
         _exact_scatter(x, 2, cores=cores),
     )
 
+    ag_x = rng.standard_normal((cores, 16, h_small)).astype(jnp.bfloat16)
     result[f"{prefix}all_gather"] = gather_case(
         lambda r, x: rc.all_gather(x, r, ag_table, axis=AXIS),
-        rng.standard_normal((cores, 16, h_small)).astype(jnp.bfloat16),
+        ag_x,
         chunk=16,
     )
+    result[f"{prefix}all_gather_vmem"] = gather_case(
+        lambda r, x: rc.all_gather(x, r, ag_table, axis=AXIS, vmem=True),
+        ag_x,
+        chunk=16,
+    )
+    ag_many_0 = rng.standard_normal((cores, 64, 512)).astype(F8)
+    ag_many_1 = rng.standard_normal((cores, 64, h_small)).astype(jnp.bfloat16)
     result[f"{prefix}all_gather_many_chunks"] = gather_case(
         lambda r, *xs: rc.all_gather_many_chunks(xs, r, ag_table, axis=AXIS, chunk=32),
-        rng.standard_normal((cores, 64, 512)).astype(F8),
-        rng.standard_normal((cores, 64, h_small)).astype(jnp.bfloat16),
+        ag_many_0,
+        ag_many_1,
         chunk=32,
     )
+    result[f"{prefix}all_gather_many_chunks_vmem"] = gather_case(
+        lambda r, *xs: rc.all_gather_many_chunks(
+            xs, r, ag_table, axis=AXIS, chunk=32, vmem=True
+        ),
+        ag_many_0,
+        ag_many_1,
+        chunk=32,
+    )
+    rag_fp8 = rng.standard_normal((cores, 24, 3, 128)).astype(F8)
     result[f"{prefix}row_all_gather_fp8"] = gather_case(
         lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS),
-        rng.standard_normal((cores, 24, 3, 128)).astype(F8),
+        rag_fp8,
         chunk=24,
     )
+    result[f"{prefix}row_all_gather_fp8_vmem"] = gather_case(
+        lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS, vmem=True),
+        rag_fp8,
+        chunk=24,
+    )
+    rag_bf16 = rng.standard_normal((cores, 64, 256)).astype(jnp.bfloat16)
     result[f"{prefix}row_all_gather_bf16"] = gather_case(
         lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS),
-        rng.standard_normal((cores, 64, 256)).astype(jnp.bfloat16),
+        rag_bf16,
+        chunk=64,
+    )
+    result[f"{prefix}row_all_gather_bf16_vmem"] = gather_case(
+        lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS, vmem=True),
+        rag_bf16,
         chunk=64,
     )
 

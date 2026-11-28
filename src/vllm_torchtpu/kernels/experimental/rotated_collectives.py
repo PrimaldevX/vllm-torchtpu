@@ -358,7 +358,13 @@ def _barrier(peers, axis, dict_ids):
     pl.semaphore_wait(sem, len(peers))
 
 
-def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
+_RS_FAST_VMEM_MAX = 54 << 20
+_AG_VMEM_MAX = 48 << 20
+
+
+def reduce_scatter(
+    x, rank, table, *, axis, dict_ids=True, fast=False, interpret=None, name=None
+):
     """x [cores * r, hidden] bf16 (this core's partial sum) -> [r, hidden] bf16,
     the sum over the cores of row block `rank`. rank int32 [1] (this core's mesh
     index), table int32 [cores * TABLE_WIDTH] (peer_table "reduce_scatter")."""
@@ -380,6 +386,10 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
     RC = 16
     CC = 512 if W % 512 == 0 else LANES
     top_k = phases - 1
+    buf_bytes = nsub * slots * r * W * 2
+    x_bytes = T * H * 2
+    use_fast = bool(fast) and (buf_bytes + x_bytes <= _RS_FAST_VMEM_MAX)
+    fast_order = (7, 6, 3, 5, 2, 4, 1, 0) if cores == 16 else (3, 2, 1, 0)
 
     def slot(buf, j, s):
         return buf.at[j * slots + s]
@@ -414,6 +424,143 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
             return lax.fori_loop(0, W // CC, cols, carry)
 
         lax.fori_loop(0, r // RC, rows, 0)
+
+    if use_fast:
+        def fast_kernel(
+            rank_ref,
+            t_ref,
+            x_ref,
+            o_ref,
+            buf,
+            x_vmem,
+            lsem_mate,
+            lsem_own,
+            send,
+            recv,
+            msend,
+            osem,
+        ):
+            base = rank_ref[0] * TABLE_WIDTH
+
+            def at(column):
+                return t_ref[base + column]
+
+            def remote(src, dst, s, rv, p):
+                pltpu.make_async_remote_copy(
+                    src, dst, s, rv, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+                ).start()
+
+            def rows_of(ref, block, j):
+                return ref.at[pl.ds(block * r, r), pl.ds(j * W, W)]
+
+            mate = at(spec.mate)
+            peers = [mate] + [at(spec.partner + k) for k in range(phases)]
+            bsem = pltpu.get_barrier_semaphore()
+            for p in peers:
+                pl.semaphore_signal(
+                    bsem, 1, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+                )
+
+            # All rotations share the exact same `chips` mate-bound row blocks
+            # (the other core-on-chip) and `chips` own row blocks. Stage them
+            # into VMEM via contiguous [r, H] HBM bursts: `to_mate` overlaps
+            # with the entry barrier, and `own` overlaps with mate ICI sends.
+            for i in fast_order:
+                blk = at(spec.rs_to_mate + i)
+                pltpu.make_async_copy(
+                    x_ref.at[pl.ds(blk * r, r)],
+                    x_vmem.at[pl.ds(blk * r, r)],
+                    lsem_mate,
+                ).start()
+            for i in fast_order:
+                blk = at(spec.rs_own + i)
+                pltpu.make_async_copy(
+                    x_ref.at[pl.ds(blk * r, r)],
+                    x_vmem.at[pl.ds(blk * r, r)],
+                    lsem_own,
+                ).start()
+
+            pl.semaphore_wait(bsem, len(peers))
+            _wait(x_vmem.at[pl.ds(0, chips * r)], lsem_mate)
+
+            # Fire all mate sends from VMEM in fast_order so slots needed by
+            # inter-chip phases land first without strided HBM reads.
+            for i in fast_order:
+                for j in range(nsub):
+                    remote(
+                        rows_of(x_vmem, at(spec.rs_to_mate + j * chips + i), j),
+                        slot(buf, j, i),
+                        msend,
+                        recv.at[j * slots + i],
+                        mate,
+                    )
+
+            _wait(x_vmem.at[pl.ds(0, chips * r)], lsem_own)
+
+            outs = []
+            for i in fast_order:
+                for j in range(nsub):
+                    _wait(slot(buf, j, i), recv.at[j * slots + i])
+                    add_into(
+                        slot(buf, j, i),
+                        rows_of(x_vmem, at(spec.rs_own + j * chips + i), j),
+                    )
+                    for k in spec.phase_ks:
+                        if (i >> k) & 1:
+                            dst = spec.base[k] + i - (1 << k)
+                            remote(
+                                slot(buf, j, i),
+                                slot(buf, j, dst),
+                                send,
+                                recv.at[j * slots + dst],
+                                at(spec.partner + j * phases + k),
+                            )
+                            break
+                        s = spec.base[k] + i
+                        _wait(slot(buf, j, s), recv.at[j * slots + s])
+                        add_into(slot(buf, j, i), slot(buf, j, s))
+                    if i == 0:
+                        c = pltpu.make_async_copy(
+                            slot(buf, j, 0),
+                            o_ref.at[:, pl.ds(j * W, W)],
+                            osem,
+                        )
+                        c.start()
+                        outs.append(c)
+
+            _wait(x_vmem.at[pl.ds(0, chips * r)], msend)
+            _wait(x_vmem.at[pl.ds(0, (chips - 1) * r)], send)
+            for c in outs:
+                c.wait()
+
+        need = buf_bytes + x_bytes
+        kw = {"interpret": interpret} if interpret is not None else {}
+        return pl.pallas_call(
+            fast_kernel,
+            out_shape=jax.ShapeDtypeStruct((r, H), jnp.bfloat16),
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pl.ANY),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            scratch_shapes=[
+                pltpu.VMEM((nsub * slots, r, W), jnp.bfloat16),
+                pltpu.VMEM((T, H), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA((nsub * slots,)),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+            ],
+            compiler_params=pltpu.CompilerParams(
+                collective_id=COLLECTIVE_ID,
+                vmem_limit_bytes=min(max(32 << 20, need + (8 << 20)), 64 << 20),
+            ),
+            name=name or f"rotated_reduce_scatter_c{cores}_t{T}_h{H}_fast",
+            **kw,
+        )(rank.reshape(1).astype(jnp.int32), table, x.astype(jnp.bfloat16))
 
     def kernel(rank_ref, t_ref, x_ref, o_ref, buf, tmp, lsem, send, recv, msend, osem):
         base = rank_ref[0] * TABLE_WIDTH
@@ -530,7 +677,9 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
     )(rank.reshape(1).astype(jnp.int32), table, x.astype(jnp.bfloat16))
 
 
-def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
+def all_gather(
+    x, rank, table, *, axis, dict_ids=True, vmem=False, interpret=None, name=None
+):
     """x [r, hidden] bf16 (this core's shard) -> [cores * r, hidden] bf16, row
     block m the shard of mesh index m. rank int32 [1] (this core's mesh index),
     table int32 [cores * TABLE_WIDTH] (peer_table "all_gather")."""
@@ -540,13 +689,16 @@ def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None
         table,
         axis=axis,
         dict_ids=dict_ids,
+        vmem=vmem,
         interpret=interpret,
         name=name,
     )
     return out
 
 
-def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
+def all_gather_many(
+    xs, rank, table, *, axis, dict_ids=True, vmem=False, interpret=None, name=None
+):
     """`all_gather` of several arrays of the same row count, each in its own
     type, in one kernel: xs [r, hidden_i] -> [cores * r, hidden_i], every array
     sent part by part along the same rotations as one block would be."""
@@ -571,6 +723,135 @@ def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, nam
     count = len(xs)
     widths = [part_widths(x.shape[1], nsub) for x in xs]
     starts = [[sum(w[:j]) for j in range(nsub)] for w in widths]
+    out_bytes = sum(T * x.shape[1] * jnp.dtype(x.dtype).itemsize for x in xs)
+    use_vmem = bool(vmem) and (out_bytes <= _AG_VMEM_MAX)
+
+    if use_vmem:
+        def vmem_kernel(rank_ref, t_ref, *refs):
+            x_refs, o_refs = refs[:count], refs[count : 2 * count]
+            o_bufs = refs[2 * count : 3 * count]
+            lsem, send, recv, msend, mrecv = refs[3 * count :]
+            me = rank_ref[0]
+            base = me * TABLE_WIDTH
+
+            def at(column):
+                return t_ref[base + column]
+
+            def blk(a, block, j):
+                return o_bufs[a].at[
+                    pl.ds(block * r, r), pl.ds(starts[a][j], widths[a][j])
+                ]
+
+            mate = at(spec.mate)
+            peers = [
+                at(spec.partner + j * phases + k)
+                for j in range(nsub)
+                for k in range(phases)
+            ]
+            bsem = pltpu.get_barrier_semaphore()
+            for p in [mate] + peers[:phases]:
+                pl.semaphore_signal(
+                    bsem, 1, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+                )
+
+            # Overlap contiguous local input load into this core's own block
+            # (never written by any peer) with the entry barrier.
+            local_in = [
+                pltpu.make_async_copy(
+                    x_refs[a], o_bufs[a].at[pl.ds(me * r, r)], lsem.at[a]
+                )
+                for a in range(count)
+            ]
+            for copy in local_in:
+                copy.start()
+
+            pl.semaphore_wait(bsem, phases + 1)
+            for copy in local_in:
+                copy.wait()
+
+            def remote(src, dst, s, rv, p):
+                pltpu.make_async_remote_copy(
+                    src, dst, s, rv, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+                ).start()
+
+            for j in range(nsub):
+                for a in range(count):
+                    remote(blk(a, me, j), blk(a, me, j), msend, mrecv.at[a], mate)
+            for k in range(phases + 1):
+                for j in range(nsub):
+                    if k > 0:
+                        for i in range(2 ** (k - 1)):
+                            n = j * ag_blocks + 2 ** (k - 1) - 1 + i
+                            block = at(spec.ag_recv + n)
+                            for a in range(count):
+                                _wait(
+                                    blk(a, block, j), recv.at[a * ag_blocks * nsub + n]
+                                )
+                            for a in range(count):
+                                remote(
+                                    blk(a, block, j),
+                                    blk(a, block, j),
+                                    msend,
+                                    mrecv.at[a],
+                                    mate,
+                                )
+                    if k < phases:
+                        partner = peers[j * phases + k]
+                        for i in range(2**k):
+                            n = j * ag_blocks + 2**k - 1 + i
+                            block = at(spec.ag_send + n)
+                            for a in range(count):
+                                src = blk(a, me, j) if i == 0 else blk(a, block, j)
+                                remote(
+                                    src,
+                                    blk(a, block, j),
+                                    send,
+                                    recv.at[a * ag_blocks * nsub + n],
+                                    partner,
+                                )
+
+            # Once array a's mate forwards land, o_bufs[a] holds all `cores`
+            # blocks; drain contiguously to HBM while awaiting outbound DMAs.
+            local_out = []
+            for a in range(count):
+                _wait(o_bufs[a].at[pl.ds(0, chips * r)], mrecv.at[a])
+                copy = pltpu.make_async_copy(
+                    o_bufs[a], o_refs[a], lsem.at[count + a]
+                )
+                copy.start()
+                local_out.append(copy)
+            for a in range(count):
+                _wait(o_bufs[a].at[pl.ds(0, ag_blocks * r)], send)
+                _wait(o_bufs[a].at[pl.ds(0, chips * r)], msend)
+            for copy in local_out:
+                copy.wait()
+
+        kw = {"interpret": interpret} if interpret is not None else {}
+        hidden = "_".join(str(x.shape[1]) for x in xs)
+        return pl.pallas_call(
+            vmem_kernel,
+            out_shape=tuple(jax.ShapeDtypeStruct((T, x.shape[1]), x.dtype) for x in xs),
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                *(pl.BlockSpec(memory_space=pl.ANY) for _ in xs),
+            ],
+            out_specs=tuple(pl.BlockSpec(memory_space=pl.ANY) for _ in xs),
+            scratch_shapes=[
+                *(pltpu.VMEM((T, x.shape[1]), x.dtype) for x in xs),
+                pltpu.SemaphoreType.DMA((2 * count,)),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA((ag_blocks * nsub * count,)),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA((count,)),
+            ],
+            compiler_params=pltpu.CompilerParams(
+                collective_id=COLLECTIVE_ID,
+                vmem_limit_bytes=min(max(32 << 20, out_bytes + (8 << 20)), 64 << 20),
+            ),
+            name=name or f"rotated_all_gather_c{cores}_t{T}_h{hidden}_vmem",
+            **kw,
+        )(rank.reshape(1).astype(jnp.int32), table, *xs)
 
     def kernel(rank_ref, t_ref, *refs):
         x_refs, o_refs = refs[:count], refs[count : 2 * count]
@@ -691,23 +972,37 @@ def _chunked(x, rows, call):
     return outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0)
 
 
-def reduce_scatter_chunks(x, rank, table, *, axis, chunk, dict_ids=True):
+def reduce_scatter_chunks(
+    x, rank, table, *, axis, chunk, dict_ids=True, fast=False
+):
     """One reduce_scatter per `chunk`-row chunk of x, the outputs in chunk
     order: `lax.psum_scatter(tiled=True)` of each chunk, concatenated."""
     return _chunked(
-        x, chunk, lambda c: reduce_scatter(c, rank, table, axis=axis, dict_ids=dict_ids)
+        x,
+        chunk,
+        lambda c: reduce_scatter(
+            c, rank, table, axis=axis, dict_ids=dict_ids, fast=fast
+        ),
     )
 
 
-def all_gather_chunks(x, rank, table, *, axis, chunk, dict_ids=True):
+def all_gather_chunks(
+    x, rank, table, *, axis, chunk, dict_ids=True, vmem=False
+):
     """One all_gather per `chunk`-row chunk of this core's rows x, the outputs
     in chunk order: `lax.all_gather(tiled=True)` of each chunk, concatenated."""
     return _chunked(
-        x, chunk, lambda c: all_gather(c, rank, table, axis=axis, dict_ids=dict_ids)
+        x,
+        chunk,
+        lambda c: all_gather(
+            c, rank, table, axis=axis, dict_ids=dict_ids, vmem=vmem
+        ),
     )
 
 
-def all_gather_many_chunks(xs, rank, table, *, axis, chunk, dict_ids=True):
+def all_gather_many_chunks(
+    xs, rank, table, *, axis, chunk, dict_ids=True, vmem=False
+):
     """`all_gather_chunks` of several arrays of the same rows in one kernel
     per chunk: the outputs of each array in chunk order."""
     calls = [
@@ -717,6 +1012,7 @@ def all_gather_many_chunks(xs, rank, table, *, axis, chunk, dict_ids=True):
             table,
             axis=axis,
             dict_ids=dict_ids,
+            vmem=vmem,
         )
         for c in range(xs[0].shape[0] // chunk)
     ]

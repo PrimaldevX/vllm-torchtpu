@@ -418,6 +418,8 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
+    TPU_PREFILL_ROTATED_RS_FAST: bool = False
+    TPU_PREFILL_ROTATED_AG_VMEM: bool = False
     TPU_MTP_EH_PROJ_TP: bool = False
     TPU_MTP_ONEHOT_AR: bool = True
     TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: int = 0
@@ -3162,6 +3164,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Bit-identical to the default schedule. Default off.
     "TPU_PREFILL_FUSED_OPROJ_RS_FAST": env_bool(
         "TPU_PREFILL_FUSED_OPROJ_RS_FAST", default=False
+    ),
+    # VMEM-staged pipelined schedule for rotated_collectives.reduce_scatter:
+    # stages mate-bound and own row blocks into VMEM via contiguous [r, H] HBM
+    # bursts (overlapping mate loads with the entry barrier and own loads with
+    # mate ICI sends) and fires inter-chip phases eagerly in fast_order.
+    # Bit-identical to the default schedule. Default off.
+    "TPU_PREFILL_ROTATED_RS_FAST": env_bool(
+        "TPU_PREFILL_ROTATED_RS_FAST", default=False
+    ),
+    # VMEM-resident mode for rotated_collectives.all_gather(_many) and
+    # row_all_gather.all_gather when the gathered chunk fits inside VMEM:
+    # overlaps local input load with the entry barrier, runs all ICI hops and
+    # mate forwards in VMEM without intermediate HBM thrashing, and drains the
+    # finished output contiguously to HBM while awaiting outbound DMAs.
+    # Bit-identical to the default schedule. Default off.
+    "TPU_PREFILL_ROTATED_AG_VMEM": env_bool(
+        "TPU_PREFILL_ROTATED_AG_VMEM", default=False
     ),
     # RMSNorm (and fused add + RMSNorm) on >= MIN_TOKENS rows of a >= MIN_HIDDEN
     # residual stream runs as one Pallas pass (layers/adapter/rmsnorm.py) instead of

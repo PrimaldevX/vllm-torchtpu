@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
     TPU_MOE_TP_DECODE_RS_PAIRS: int = 0
     TPU_MOE_TP_DECODE_AR_WIRE: str = "bf16"
+    TPU_MOE_TP_DECODE_AR_FAST_PAIRS: bool = False
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     TPU_MOE_TP_DECODE_MAX_ROWS: int = 0
@@ -397,6 +398,7 @@ if TYPE_CHECKING:
     TPU_FUSED_ADD_RMSNORM_QUANT_MOE: bool = False
     TPU_FUSED_ADD_RMSNORM_SLICES: int = 0
     TPU_FUSED_NORM_QKVA: bool = False
+    TPU_FUSED_NORM_QKVA_TILE_K: int = 0
     TPU_PREFILL_SEQ_PARALLEL: bool = False
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_PREFILL_SEQ_PARALLEL_EP: bool = False
@@ -1748,6 +1750,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "bf16",
         ["", "bf16", "int16", "int8"],
         case_sensitive=False,
+    ),
+    # moe_tp_decode / moe_tp_decode_nvfp4: when chip-paired RS is active
+    # (TPU_MOE_TP_DECODE_RS_PAIRS > 0), run the pipelined whole-chunk
+    # fast-pairs schedule: overlap Stage-1 mate recv + encode with Stage-2
+    # inter-chip RS sends per chip, keep own-chip sum in f32 without local
+    # quant/DMA/dequant, wait once on batched RS receive, and run chip-paired
+    # all-gather without piece fragmentation (plus chunk-overlapped combine
+    # staging in moe_tp_decode_nvfp4). Default off.
+    "TPU_MOE_TP_DECODE_AR_FAST_PAIRS": env_bool(
+        "TPU_MOE_TP_DECODE_AR_FAST_PAIRS", default=False
     ),
     # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
     # exchange at least this many rows (0: none) exchange each column chunk
@@ -3211,6 +3223,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # last bf16 ulp (the kernel's bf16 x fp8 dot accumulates in f32; XLA's fp8 x
     # fp8 dot below it).
     "TPU_FUSED_NORM_QKVA": env_bool("TPU_FUSED_NORM_QKVA"),
+    # Optional K-slab width override for kernels/fused_norm_qkva.py (0 = default
+    # 1024 with nbuf=3; e.g. 2048 uses nbuf=2 for 2x longer contiguous HBM
+    # bursts and slices the epilogue norm/quant by NORM_ROWS to avoid VREG
+    # spills). Must divide hidden and be a multiple of 128.
+    "TPU_FUSED_NORM_QKVA_TILE_K": env_nonnegative_int(
+        "TPU_FUSED_NORM_QKVA_TILE_K", 0
+    ),
     # Skip O(prompt_len) host copies of already-computed prompt tokens in
     # InputBatch.add_request / swap_states / condense when no penalties, prompt
     # logprobs, prompt embeddings, or host-context draft proposers are active,

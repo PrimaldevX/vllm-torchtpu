@@ -377,6 +377,7 @@ def kernel_name(
     piece_rows: int = 0,
     rs_pair_rows: int = 0,
     wire: str = "bf16",
+    ar_fast_pairs: bool = False,
     row_gather: bool = False,
     compact: bool = False,
     compact_rows: int = _COMPACT_ROWS,
@@ -393,11 +394,14 @@ def kernel_name(
     if num_experts is not None and num_experts != experts:
         name += f"-ne_{num_experts}"
     if rs_pair_rows:
-        name += (
+        tag = (
             f"-rspairs_{rs_pair_rows}"
             if wire == "bf16"
             else f"-rspairs_{rs_pair_rows}_{wire}"
         )
+        if ar_fast_pairs:
+            tag += "_fp"
+        name += tag
     if pair_rows:
         name += f"-pairs_{pair_rows}"
     if piece_rows:
@@ -431,6 +435,7 @@ def can_use_moe_tp_decode_nvfp4(
     exchange_pieces: int = 0,
     rs_pairs: int = 0,
     ar_wire: str = "bf16",
+    ar_fast_pairs: bool = False,
     row_buckets: tuple[int, ...] = ROW_BUCKETS,
     row_gather: bool = False,
     compact: bool = False,
@@ -500,7 +505,14 @@ def can_use_moe_tp_decode_nvfp4(
         return False
     try:
         spec = all_reduce.make_spec(
-            n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+            n_ranks,
+            m,
+            h,
+            ag_pairs,
+            exchange_pieces,
+            rs_pairs,
+            ar_wire,
+            fast_pairs=ar_fast_pairs,
         )
     except ValueError:
         return False
@@ -624,6 +636,23 @@ def _stage_partial(owner_ref, shared_ref, out_ref, n_valid, routed_scale):
         cols = pl.ds(c0, _Q_BLOCK)
         part = _combine(owner_ref[pl.ds(0, m), cols], shared_ref[:, cols], routed_scale)
         out_ref[:, cols] = jnp.where(row < nv, part.astype(jnp.float32), 0.0).astype(
+            out_ref.dtype
+        )
+
+
+def _stage_partial_chunk(
+    owner_ref, shared_ref, out_ref, col_idx, cw, rows, nv, routed_scale
+):
+    """Stage one `cw`-column chunk (`col_idx`) of `_stage_partial` for rows
+    `[0, rows)` in sub-blocks <= 256 cols to keep VREG pressure bounded while
+    overlapping combine with fast-pairs Stage-1 mate and Stage-2 RS DMAs."""
+    sub = 256 if cw % 256 == 0 else 128
+    row = lax.broadcasted_iota(jnp.int32, (rows, sub), 0)
+    r_sl = pl.ds(0, rows)
+    for off in range(0, cw, sub):
+        cols = pl.ds(pl.multiple_of(col_idx * cw + off, sub), sub)
+        part = _combine(owner_ref[r_sl, cols], shared_ref[r_sl, cols], routed_scale)
+        out_ref[r_sl, cols] = jnp.where(row < nv, part.astype(jnp.float32), 0.0).astype(
             out_ref.dtype
         )
 
@@ -1378,8 +1407,24 @@ def _kernel(
             w2_n_chunk=w2_n_chunk,
             fixed_rows=compact_fixed_rows(m, sx_ref.shape[0]),
         )
-        _stage_partial(owner_ref, shared_ref, out_ref, n_valid, routed_scale)
-        all_reduce.epilogue_staged(ar_spec, rank, n_valid, out_ref, ar_scr)
+        if ar_spec.fast_pairs:
+            cw = h // ar_spec.n
+            all_reduce.epilogue_staged(
+                ar_spec,
+                rank,
+                n_valid,
+                out_ref,
+                ar_scr,
+                stage_all=lambda: _stage_partial(
+                    owner_ref, shared_ref, out_ref, n_valid, routed_scale
+                ),
+                stage_chunk=lambda col_idx, r, nv: _stage_partial_chunk(
+                    owner_ref, shared_ref, out_ref, col_idx, cw, r, nv, routed_scale
+                ),
+            )
+        else:
+            _stage_partial(owner_ref, shared_ref, out_ref, n_valid, routed_scale)
+            all_reduce.epilogue_staged(ar_spec, rank, n_valid, out_ref, ar_scr)
         return
     if row_gather:
         _quantize_blocks_rows_f32(x_ref[...], xq_ref, xs_ref)
@@ -1552,6 +1597,7 @@ def _kernel(
         "exchange_pieces",
         "rs_pairs",
         "ar_wire",
+        "ar_fast_pairs",
         "row_gather",
         "compact",
         "compact_rows",
@@ -1584,6 +1630,7 @@ def moe_tp_decode_nvfp4(
     exchange_pieces: int = 0,
     rs_pairs: int = 0,
     ar_wire: str = "bf16",
+    ar_fast_pairs: bool = False,
     row_gather: bool = False,
     compact: bool = False,
     compact_rows: int = _COMPACT_ROWS,
@@ -1626,7 +1673,14 @@ def moe_tp_decode_nvfp4(
             f"row_gather / compact need a multiple of {_GROUP} rows, got {m}"
         )
     ar_spec = all_reduce.make_spec(
-        n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+        n_ranks,
+        m,
+        h,
+        ag_pairs,
+        exchange_pieces,
+        rs_pairs,
+        ar_wire,
+        fast_pairs=ar_fast_pairs,
     )
     g = group_size(i, experts)
     if compact and (g != 1 or b13 > info.num_lanes):
@@ -1801,6 +1855,7 @@ def moe_tp_decode_nvfp4(
             piece_rows=ar_spec.piece_rows,
             rs_pair_rows=ar_spec.rs_pair_rows,
             wire=ar_spec.wire,
+            ar_fast_pairs=ar_spec.fast_pairs,
             row_gather=row_gather,
             compact=compact,
             compact_rows=compact_rows,

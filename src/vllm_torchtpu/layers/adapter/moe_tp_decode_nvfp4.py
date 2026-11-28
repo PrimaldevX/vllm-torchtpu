@@ -323,6 +323,7 @@ def _admit(
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rs_pairs, ar_wire = fp8_decode._resolve_ar_rs_pairs(ag_pairs)
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
     rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64)
     eff_dp = dp_size if allow_dp else 1
     compact = bool(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT)
@@ -331,7 +332,11 @@ def _admit(
     decode_w2_n_chunk = int(envs.TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK) or 2048
     row_buckets = _row_buckets(rows_above_64, dp_size=eff_dp, compact=compact)
     max_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS)
-    extra_ar = {"rs_pairs": rs_pairs, "ar_wire": ar_wire} if rs_pairs else {}
+    extra_ar: dict[str, Any] = (
+        {"rs_pairs": rs_pairs, "ar_wire": ar_wire} if rs_pairs else {}
+    )
+    if ar_fast_pairs:
+        extra_ar["ar_fast_pairs"] = True
 
     def _can_use_admit(*args, topk: int, n_ranks: int) -> bool:
         def can_use(**schedule) -> bool:
@@ -669,11 +674,13 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         )
 
     decode_w2_n_chunk = statics.decode_w2_n_chunk or statics.w2_n_chunk
-    extra_ar = (
+    extra_ar: dict[str, Any] = (
         {"rs_pairs": statics.rs_pairs, "ar_wire": statics.ar_wire}
         if statics.rs_pairs
         else {}
     )
+    if statics.ar_fast_pairs and statics.rs_pairs:
+        extra_ar["ar_fast_pairs"] = True
 
     def _can_use(
         x, scores, bias, *weights, row_gather: bool = False, compact: bool = False

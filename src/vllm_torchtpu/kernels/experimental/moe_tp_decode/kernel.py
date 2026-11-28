@@ -285,6 +285,7 @@ def kernel_name(
     packed_fp4=False,
     rs_pair_rows=0,
     wire="bf16",
+    ar_fast_pairs=False,
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -300,11 +301,14 @@ def kernel_name(
     if fast:
         name += "-fast"
     if rs_pair_rows:
-        name += (
+        tag = (
             f"-rspairs_{rs_pair_rows}"
             if wire == "bf16"
             else f"-rspairs_{rs_pair_rows}_{wire}"
         )
+        if ar_fast_pairs:
+            tag += "_fp"
+        name += tag
     if pair_rows:
         name += f"-pairs_{pair_rows}"
     if piece_rows:
@@ -339,6 +343,7 @@ def can_use_moe_tp_decode(
     exchange_pieces: int = 0,
     rs_pairs: int = 0,
     ar_wire: str = "bf16",
+    ar_fast_pairs: bool = False,
 ) -> bool:
     """Trace-time admission; False means the caller keeps its own path.
 
@@ -411,7 +416,14 @@ def can_use_moe_tp_decode(
         return False
     try:
         spec = all_reduce.make_spec(
-            n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+            n_ranks,
+            m,
+            h,
+            ag_pairs,
+            exchange_pieces,
+            rs_pairs,
+            ar_wire,
+            fast_pairs=ar_fast_pairs,
         )
     except ValueError:
         return False
@@ -1129,6 +1141,7 @@ def _kernel(
         "exchange_pieces",
         "rs_pairs",
         "ar_wire",
+        "ar_fast_pairs",
         "half_n_chunk",
         "gather_down",
         "mxu_order",
@@ -1159,6 +1172,7 @@ def moe_tp_decode(
     exchange_pieces: int = 0,
     rs_pairs: int = 0,
     ar_wire: str = "bf16",
+    ar_fast_pairs: bool = False,
     half_n_chunk: bool = False,
     gather_down: bool = False,
     mxu_order: bool = False,
@@ -1235,7 +1249,14 @@ def moe_tp_decode(
     shared_inter = shared_w2.shape[0]
     info = pltpu.get_tpu_info()
     ar_spec = all_reduce.make_spec(
-        n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs, ar_wire
+        n_ranks,
+        m,
+        h,
+        ag_pairs,
+        exchange_pieces,
+        rs_pairs,
+        ar_wire,
+        fast_pairs=ar_fast_pairs,
     )
     ic = _i_chunk(i)
     plan = _vmem_plan(
@@ -1375,6 +1396,7 @@ def moe_tp_decode(
             packed_fp4,
             ar_spec.rs_pair_rows,
             ar_spec.wire,
+            ar_spec.fast_pairs,
         ),
     )(
         *metas,

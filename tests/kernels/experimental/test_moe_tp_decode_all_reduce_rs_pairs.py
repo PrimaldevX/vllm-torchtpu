@@ -307,6 +307,64 @@ def test_tpu7x_lowering_k3_8_and_16_ranks(monkeypatch):
             assert "-cp16" in hlo
 
 
+def test_fast_pairs_spec_vmem_and_tpu7x_lowering(monkeypatch):
+    """Verify fast_pairs spec/naming, VMEM savings, and TPU7x lowering for 8c & 16c."""
+    info = _tpu7x()
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    s_std = all_reduce.make_spec(8, 48, 6144, 32, 16, 32, "int16", fast_pairs=False)
+    s_fp = all_reduce.make_spec(8, 48, 6144, 32, 0, 32, "int16", fast_pairs=True)
+    assert s_fp.fast_pairs and not s_std.fast_pairs
+    assert "-rspairs_48_int16_fp-pairs_48" in all_reduce.kernel_name(s_fp)
+    assert all_reduce.vmem_bytes(s_fp, info) < all_reduce.vmem_bytes(s_std, info)
+
+    # fast_pairs=True without rs_pairs clamps cleanly to False.
+    s_off = all_reduce.make_spec(8, 48, 6144, 48, 16, 0, "bf16", fast_pairs=True)
+    assert not s_off.fast_pairs
+
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("d",))
+    sds = jax.ShapeDtypeStruct
+    specs = (P("d"), P("d"), P(), P(), P(), P()) + (P("d"),) * 8
+    for n_ranks, m, cp in ((8, 32, False), (8, 48, True), (8, 96, True), (16, 96, True)):
+        x, sc, b, *w = _glm52_ep2tp4_shapes(m)
+        sc_i32 = sds((), jnp.int32)
+        fn = jax.jit(
+            jax.shard_map(
+                lambda x_, sc_, b_, nv_, rk_, e0_, *w_, nr=n_ranks, c=cp: (
+                    nvfp4_pkg.moe_tp_decode_nvfp4(
+                        x_,
+                        sc_,
+                        b_,
+                        nv_,
+                        rk_,
+                        *w_,
+                        e0_,
+                        routed_scale=2.5,
+                        topk=8,
+                        n_ranks=nr,
+                        fast=True,
+                        w2_n_chunk=1024,
+                        ag_pairs=32,
+                        exchange_pieces=0,
+                        rs_pairs=32,
+                        ar_wire="int16",
+                        ar_fast_pairs=True,
+                        compact=c,
+                        compact_rows=16,
+                    )
+                ),
+                mesh=mesh,
+                in_specs=specs,
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )
+        hlo = fn.trace(x, sc, b, sc_i32, sc_i32, sc_i32, *w).lower(
+            lowering_platforms=("tpu",)
+        ).as_text()
+        assert "tpu_custom_call" in hlo
+        assert "_int16_fp-" in hlo
+
+
 def test_k3_env_parsing_and_resolve_rs_pairs(monkeypatch):
     """Verify new K3 env knobs and _resolve_ar_rs_pairs precedence."""
     from vllm_torchtpu.layers.adapter import moe_tp_decode as fp8_adapter

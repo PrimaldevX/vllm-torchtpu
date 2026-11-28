@@ -187,6 +187,7 @@ class _OpStatics:
     # reduce-scatter over ar_wire ("bf16", "int16", or "int8"; 0: flat RS).
     rs_pairs: int = 0
     ar_wire: str = "bf16"
+    ar_fast_pairs: bool = False
     # TPU_MOE_TP_DECODE_PAD_ROWS: a token count between two kernel row counts
     # runs the kernel on the next one (see _kernel_rows). Same bits per row.
     pad_rows: bool = False
@@ -492,6 +493,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rs_pairs, ar_wire = _resolve_ar_rs_pairs(ag_pairs)
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
     rg_min_rows = int(envs.TPU_MOE_TP_DECODE_RG_MIN_ROWS)
     incumbent_max_rows = int(envs.TPU_MOE_TP_DECODE_INCUMBENT_MAX_ROWS)
     if rhs_quant_dtype is not None and par.use_ep:
@@ -526,6 +528,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
                     exchange_pieces=exchange_pieces,
                     rs_pairs=rs_pairs,
                     ar_wire=ar_wire,
+                    ar_fast_pairs=ar_fast_pairs,
                 )
             ):
                 return True
@@ -543,6 +546,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
                 exchange_pieces=exchange_pieces,
                 rs_pairs=rs_pairs,
                 ar_wire=ar_wire,
+                ar_fast_pairs=ar_fast_pairs,
             )
 
         rows = tuple(m for m in kernel.row_buckets() if _row_served(m))
@@ -572,6 +576,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         exchange_pieces=exchange_pieces,
         rs_pairs=rs_pairs,
         ar_wire=ar_wire,
+        ar_fast_pairs=ar_fast_pairs,
         pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
         half_n_chunk=bool(envs.TPU_MOE_TP_DECODE_HALF_N_CHUNK),
         gather_down=gather_down,
@@ -785,6 +790,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     exchange_pieces=statics.exchange_pieces,
                     rs_pairs=statics.rs_pairs,
                     ar_wire=statics.ar_wire,
+                    ar_fast_pairs=statics.ar_fast_pairs,
                 )
             ):
                 return kernel_rg.moe_tp_decode_rg(
@@ -803,6 +809,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     exchange_pieces=statics.exchange_pieces,
                     rs_pairs=statics.rs_pairs,
                     ar_wire=statics.ar_wire,
+                    ar_fast_pairs=statics.ar_fast_pairs,
                 )[:n]
             if (
                 not statics.incumbent_max_rows or m <= statics.incumbent_max_rows
@@ -819,6 +826,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 exchange_pieces=statics.exchange_pieces,
                 rs_pairs=statics.rs_pairs,
                 ar_wire=statics.ar_wire,
+                ar_fast_pairs=statics.ar_fast_pairs,
             ):
                 return kernel.moe_tp_decode(
                     xp,
@@ -837,6 +845,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     exchange_pieces=statics.exchange_pieces,
                     rs_pairs=statics.rs_pairs,
                     ar_wire=statics.ar_wire,
+                    ar_fast_pairs=statics.ar_fast_pairs,
                     half_n_chunk=statics.half_n_chunk,
                     gather_down=statics.gather_down,
                     mxu_order=statics.mxu_order,
@@ -858,6 +867,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 exchange_pieces=statics.exchange_pieces,
                 rs_pairs=statics.rs_pairs,
                 ar_wire=statics.ar_wire,
+                ar_fast_pairs=statics.ar_fast_pairs,
             )
         ):
             # Row-gathered expert compute: the same output bits as the
@@ -878,6 +888,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 exchange_pieces=statics.exchange_pieces,
                 rs_pairs=statics.rs_pairs,
                 ar_wire=statics.ar_wire,
+                ar_fast_pairs=statics.ar_fast_pairs,
             )
         if (
             allow_kernel
@@ -896,6 +907,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 exchange_pieces=statics.exchange_pieces,
                 rs_pairs=statics.rs_pairs,
                 ar_wire=statics.ar_wire,
+                ar_fast_pairs=statics.ar_fast_pairs,
             )
         ):
             return kernel.moe_tp_decode(
@@ -915,6 +927,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 exchange_pieces=statics.exchange_pieces,
                 rs_pairs=statics.rs_pairs,
                 ar_wire=statics.ar_wire,
+                ar_fast_pairs=statics.ar_fast_pairs,
                 half_n_chunk=statics.half_n_chunk,
                 gather_down=statics.gather_down,
                 mxu_order=statics.mxu_order,
@@ -1375,6 +1388,7 @@ def _selftest(
     pieces: int = 0,
     rs_pairs: int = 0,
     ar_wire: str = "bf16",
+    ar_fast_pairs: bool = False,
 ) -> list[tuple[int, int, int]]:
     """Run the kernel's all-reduce alone for every armed (rows, hidden) and row
     path through the op's mesh and rank operand, with the kernel's chip-pair
@@ -1387,7 +1401,14 @@ def _selftest(
     try:
         for m, h in buckets:
             spec = all_reduce.make_spec(
-                n_ranks, m, h, ag_pairs, pieces, rs_pairs, ar_wire
+                n_ranks,
+                m,
+                h,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                ar_wire,
+                fast_pairs=ar_fast_pairs,
             )
             op = _selftest_op(topo.mesh, spec)
             x = all_reduce.selftest_inputs(spec)
@@ -1558,6 +1579,7 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rs_pairs, ar_wire = _resolve_ar_rs_pairs(ag_pairs)
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
     if plan and (ag_pairs > 0 or rs_pairs > 0):
         assert not isinstance(topo, str)
         places = _chip_places(topo)
@@ -1579,7 +1601,16 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         assert not isinstance(topo, str)
         device = plan[0][0].routed_experts.w13_weight.device
         failures = (
-            _selftest(topo, buckets, device, ag_pairs, pieces, rs_pairs, ar_wire)
+            _selftest(
+                topo,
+                buckets,
+                device,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                ar_wire,
+                ar_fast_pairs,
+            )
             if rs_pairs
             else _selftest(topo, buckets, device, ag_pairs, pieces)
         )
@@ -1632,7 +1663,11 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         mesh_index,
         sorted({m for m, _ in buckets}),
         f"from {ag_pairs} rows" if ag_pairs else "off",
-        f"from {rs_pairs} rows ({ar_wire})" if rs_pairs else "off",
+        (
+            f"from {rs_pairs} rows ({ar_wire}{', fast_pairs' if ar_fast_pairs else ''})"
+            if rs_pairs
+            else "off"
+        ),
         f"from {pieces} rows" if pieces else "off",
         sig,
         refused or "none",
@@ -1914,6 +1949,7 @@ def _admit_common(
         return no_rows_msg(w13, scales, shared)
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     rs_pairs, ar_wire = _resolve_ar_rs_pairs(ag_pairs)
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
     base_statics = dict(
         topk=topk,
         routed_scale=float(runner.routed_scaling_factor),
@@ -1927,6 +1963,7 @@ def _admit_common(
         exchange_pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
         rs_pairs=rs_pairs,
         ar_wire=ar_wire,
+        ar_fast_pairs=ar_fast_pairs,
         pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
     )
     statics = build_statics(base_statics, runner, hidden, topk, scales, shared)
@@ -2220,6 +2257,7 @@ def _arm_layers(
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rs_pairs, ar_wire = _resolve_ar_rs_pairs(ag_pairs)
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
     if plan and (ag_pairs > 0 or rs_pairs > 0):
         assert not isinstance(topo, str)
         places = (
@@ -2237,7 +2275,16 @@ def _arm_layers(
         assert not isinstance(topo, str)
         device = plan[0][0].routed_experts.w13_weight.device
         failures = (
-            _selftest(topo, uncovered, device, ag_pairs, pieces, rs_pairs, ar_wire)
+            _selftest(
+                topo,
+                uncovered,
+                device,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                ar_wire,
+                ar_fast_pairs,
+            )
             if rs_pairs
             else _selftest(topo, uncovered, device, ag_pairs, pieces)
             if (ag_pairs or pieces)

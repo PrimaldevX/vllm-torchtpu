@@ -445,6 +445,7 @@ if TYPE_CHECKING:
     TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
     TPU_FUSED_OPROJ_AR_WIRE: str = "bf16"
     TPU_FUSED_OPROJ_AR_FAST_PAIRS: bool = False
+    TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES: bool = False
     TPU_SMALL_ALL_GATHER_CHIP_PAIRS: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
@@ -3366,6 +3367,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # land AllGather directly into o_ref.
     "TPU_FUSED_OPROJ_AR_FAST_PAIRS": env_bool(
         "TPU_FUSED_OPROJ_AR_FAST_PAIRS", default=False
+    ),
+    # With TPU_FUSED_OPROJ_AR_FAST_PAIRS: pipeline the two lane-aligned halves
+    # of each output chunk across Stage-2 RS and AllGather so Half-0 AG overlaps
+    # Half-1 Stage-2 RS on ICI. Bit-identical (0 ULP) across bf16/int16/int8.
+    "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES": env_bool(
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES", default=False
     ),
     # Run the DCP indexer's small_all_gather in 2-stage chip-paired mode on
     # meshes of >= 4 even cores (adjacent rank pairs on the same chip), halving

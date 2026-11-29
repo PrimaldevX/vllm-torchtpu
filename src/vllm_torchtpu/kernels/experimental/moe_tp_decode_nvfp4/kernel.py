@@ -265,6 +265,18 @@ def _vmem_plan(
     return need, min(limit, info.vmem_capacity_bytes)
 
 
+def _smem_coeff_supported(
+    compact: bool, local_experts: int, num_experts: int, lanes: int
+) -> bool:
+    """Whether compact SMEM routing coefficients can be sliced from wtab
+    without a matmul (TP where local == num_experts, or EPxTP where
+    local_experts is a lane-aligned divisor of num_experts, e.g. 128 of 256)."""
+    return bool(compact) and (
+        local_experts == num_experts
+        or (local_experts % lanes == 0 and num_experts % local_experts == 0)
+    )
+
+
 def _vmem_plan_compact(
     m,
     h,
@@ -295,7 +307,9 @@ def _vmem_plan_compact(
     f32, bf16, u32 = jnp.float32, jnp.bfloat16, jnp.uint32
     rows = m + _GROUP
     r = compact_rows
-    use_smem_coeff = bool(smem_coeff) and local_experts == num_experts
+    use_smem_coeff = bool(smem_coeff) and _smem_coeff_supported(
+        True, local_experts, num_experts, lanes
+    )
     slab_w_bytes = (
         t((r, lanes), f32) + t((_COMPACT_ROWS, e_tab), f32)
         if use_smem_coeff
@@ -355,7 +369,10 @@ def _select_vmem_plan(
 ) -> tuple[int, int, int] | None:
     """Return ``(nb, need_bytes, vmem_limit_bytes)`` for the deepest ring that
     fits within the VMEM fraction, or ``None``."""
-    candidates = _RING_BUFFER_CANDIDATES_FAST if fast_ring else _RING_BUFFER_CANDIDATES
+    use_fast_ring = bool(fast_ring) and compact
+    candidates = (
+        _RING_BUFFER_CANDIDATES_FAST if use_fast_ring else _RING_BUFFER_CANDIDATES
+    )
     for nb in candidates:
         plan = _vmem_plan(
             m,
@@ -373,7 +390,7 @@ def _select_vmem_plan(
             compact=compact,
             local_experts=local_experts,
             compact_rows=compact_rows,
-            fast_ring=fast_ring,
+            fast_ring=use_fast_ring,
             smem_coeff=smem_coeff,
         )
         if plan is not None:
@@ -632,8 +649,9 @@ def _store_slot_table(wtab, e0, local, tab_ref, coeff_ref=None):
     rows; n_e in row R. The local window of columns (e0 is runtime data) and
     each row's rank among its column's routed rows come from 0/1 matmuls, so
     every value is a small integer, exact in f32. When ``coeff_ref`` is given
-    (local == num_experts, so e0 == 0 and w == e_pad), also stores each slot's
-    exact f32 routing weight in ``coeff_ref [R, W]``."""
+    (TP where local == num_experts, or EPxTP where local_experts is a
+    lane-aligned divisor of num_experts), also stores each slot's exact f32
+    routing weight in ``coeff_ref [R, W]``."""
     m, e_pad = wtab.shape
     w = tab_ref.shape[1]
     r = tab_ref.shape[0] - 1
@@ -651,12 +669,25 @@ def _store_slot_table(wtab, e0, local, tab_ref, coeff_ref=None):
     rank = jnp.dot(jnp.where(earlier, 1.0, 0.0), loc_p, preferred_element_type=f32)
     n_e = jnp.sum(loc, axis=0, keepdims=True)  # [1, w]
     rows_f = lax.broadcasted_iota(jnp.int32, (m, w), 0).astype(f32)
+    w_loc = None
+    if coeff_ref is not None:
+        if e_pad == w:
+            w_loc = wtab
+        else:
+            ep_size = e_pad // w
+            w_loc = wtab[:, 0:w]
+            for ep_idx in range(1, ep_size):
+                w_loc = jnp.where(
+                    e0 == ep_idx * local,
+                    wtab[:, ep_idx * w : (ep_idx + 1) * w],
+                    w_loc,
+                )
     for j in range(r):
         sel = jnp.logical_and(loc != 0, rank == float(j))
         rj = jnp.sum(jnp.where(sel, rows_f, 0.0), axis=0, keepdims=True)
         tab_ref[j : j + 1, :] = jnp.where(n_e > j, rj, float(m)).astype(jnp.int32)
-        if coeff_ref is not None:
-            cj = jnp.sum(jnp.where(sel, wtab, 0.0), axis=0, keepdims=True)
+        if coeff_ref is not None and w_loc is not None:
+            cj = jnp.sum(jnp.where(sel, w_loc, 0.0), axis=0, keepdims=True)
             coeff_ref[j : j + 1, :] = jnp.where(n_e > j, cj, 0.0)
     tab_ref[r : r + 1, :] = n_e.astype(jnp.int32)
 
@@ -1773,7 +1804,10 @@ def moe_tp_decode_nvfp4(
             f"{info.num_lanes}"
         )
     row_gather = row_gather and not compact
-    use_smem_coeff = bool(smem_coeff) and compact and experts == num_experts
+    use_fast_ring = bool(fast_ring) and compact
+    use_smem_coeff = bool(smem_coeff) and _smem_coeff_supported(
+        compact, experts, num_experts, info.num_lanes
+    )
     if compact and compact_rows not in _COMPACT_SLAB_CHOICES:
         raise ValueError(
             f"compact_rows must be one of {_COMPACT_SLAB_CHOICES}, got {compact_rows}"
@@ -1813,7 +1847,7 @@ def moe_tp_decode_nvfp4(
         compact=compact,
         local_experts=experts,
         compact_rows=compact_rows,
-        fast_ring=fast_ring,
+        fast_ring=use_fast_ring,
         smem_coeff=use_smem_coeff,
     )
     if plan is None:
@@ -1934,7 +1968,7 @@ def moe_tp_decode_nvfp4(
             w2_n_chunk=w2_n_chunk,
             row_gather=row_gather,
             compact=compact,
-            fast_ring=fast_ring,
+            fast_ring=use_fast_ring,
             smem_coeff=use_smem_coeff,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
@@ -1954,7 +1988,7 @@ def moe_tp_decode_nvfp4(
                 xq_scr,
                 xs_scr,
                 pltpu.VMEM((owner_rows, h), jnp.float32),
-                pltpu.VMEM((m, h), _shared_scratch_dtype(m, fast_ring=fast_ring)),
+                pltpu.VMEM((m, h), _shared_scratch_dtype(m, fast_ring=use_fast_ring)),
                 pltpu.VMEM((rows, e_pad), jnp.float32),
                 pltpu.VMEM((4 if fast else 1, e_pad), jnp.int32),
                 pltpu.SMEM((4 if fast else 1, e_pad), jnp.int32),
@@ -1990,7 +2024,7 @@ def moe_tp_decode_nvfp4(
             row_gather=row_gather,
             compact=compact,
             compact_rows=compact_rows,
-            fast_ring=fast_ring,
+            fast_ring=use_fast_ring,
             smem_coeff=use_smem_coeff,
         ),
     )(

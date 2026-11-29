@@ -453,6 +453,7 @@ if TYPE_CHECKING:
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_WIRE: str = "bf16"
     TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS: bool = False
+    TPU_DCP_ONLINE_LSE_COMBINE_STREAM: bool = False
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
@@ -3428,6 +3429,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # schedule. Default off.
     "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS": env_bool(
         "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS", default=False
+    ),
+    # Streaming pairs schedule for TPU_DCP_ONLINE_LSE_COMBINE (int8 pairs mode):
+    # keeps the entry barrier unchanged (no barrier skew), prefetches only 2
+    # mate blocks before Stage-1 so remote ICI pushes start earlier while later
+    # mate packs overlap ICI flight, quantizes int8 directly in VREGs into
+    # inline scale headers (dropping chunk_f32 and compacting own-chip scratch),
+    # and uses pure FMA on finite int8 remote slots in the final merge. 0-ULP
+    # bit-identical to the default pairs int8 schedule. Default off.
+    "TPU_DCP_ONLINE_LSE_COMBINE_STREAM": env_bool(
+        "TPU_DCP_ONLINE_LSE_COMBINE_STREAM", default=False
     ),
     # Use the token-major 3D Pallas fused_project_uv kernel inside
     # project_uv_heads when TPU_DCP_MLA_UV_BEFORE_MERGE projects partials

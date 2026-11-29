@@ -282,6 +282,7 @@ if TYPE_CHECKING:
     TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS: int = 32
     TPU_INDEXER_QB_OVERLAP: bool = False
     TPU_INDEXER_OVERLAP_QB_ABSORB: bool = False
+    TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB: bool = False
     TPU_QB_OVERLAP_HONORS_SKIP_TOPK: bool = False
     TPU_SPARSE_MLA_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE: bool = False
@@ -400,6 +401,7 @@ if TYPE_CHECKING:
     TPU_FUSED_ADD_RMSNORM_SLICES: int = 0
     TPU_FUSED_NORM_QKVA: bool = False
     TPU_FUSED_NORM_QKVA_TILE_K: int = 0
+    TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y: bool = False
     TPU_PREFILL_SEQ_PARALLEL: bool = False
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_PREFILL_SEQ_PARALLEL_EP: bool = False
@@ -457,6 +459,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
+    TPU_SAMPLER_VP_PER_SHARD_RNG: bool = False
     TPU_FUSED_PROJECT_UV: bool = True
     TPU_FUSED_VSPACE_WEIGHTED_HM: bool = True
     TPU_FUSED_VSPACE_FAST: int = 0
@@ -1335,6 +1338,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention so `_absorb_q` is skipped after the indexer wait. Bit-identical.
     "TPU_INDEXER_OVERLAP_QB_ABSORB": env_bool(
         "TPU_INDEXER_OVERLAP_QB_ABSORB", default=False
+    ),
+    # With TPU_INDEXER_OVERLAP_QB_ABSORB: run the fused q_b_proj + W_UK absorb
+    # Pallas kernel (`fused_qb_absorb`) inside Stage-1 of the DCP indexer op
+    # (under the local SparseCore top-k), instead of separate q_b under Stage-1
+    # and XLA absorb_q under Stage-2. Emits [T, H, 128] q_pe and [T, H, 512]
+    # ql_nope directly, dropping the 3D q relayout and exposed Stage-2 absorb.
+    "TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB": env_bool(
+        "TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB", default=False
     ),
     # Take the q_b overlap path only in passes that run their own indexer, so an
     # IndexShare draft step traced with skip_topk reads the shared top-k table.
@@ -3000,6 +3011,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the in-graph draw's bits-to-f32 convert fuses into it, so it runs on
     # the shard's columns only. Same uniforms, same output. Read at load.
     "TPU_SAMPLER_VP_UNIFORM_SLICE": env_bool("TPU_SAMPLER_VP_UNIFORM_SLICE"),
+    # With TPU_SAMPLER_VOCAB_PARALLEL_TARGET and TPU_SAMPLER_GRAPH_RNG: draw
+    # only this rank's [rows, V/tp] uniforms (salted with vocab_start through
+    # Murmur3 fmix32) instead of a full [rows, V] tensor on every rank, cutting
+    # verify RNG + HBM traffic by TPx (e.g. 59.5 MB -> 7.43 MB at TP8). Also
+    # sizes recover_u to verify_rows when TPU_SAMPLER_VERIFY_TRIM_ROWS trims it.
+    # Statistically identical distribution across ranks; different RNG stream
+    # from the full-vocab draw. Read at load.
+    "TPU_SAMPLER_VP_PER_SHARD_RNG": env_bool("TPU_SAMPLER_VP_PER_SHARD_RNG"),
     # With TPU_SAMPLER_FUSED_CHAIN: the fused verify chain draws its three
     # uniforms (bonus_u, accept_u, recover_u) inside the compiled program
     # instead of as six eager programs before it. Dynamo cannot take a
@@ -3253,6 +3272,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FUSED_NORM_QKVA_TILE_K": env_nonnegative_int(
         "TPU_FUSED_NORM_QKVA_TILE_K", 0
     ),
+    # With TPU_FUSED_NORM_QKVA: omit the HBM write (and completion barrier) of
+    # the normalized activation y on non-indexed MLA layers whose downstream
+    # forward consumes only (new_residual, q_c, kv_c_normed, k_pe) from the
+    # prologue slot. Bit-identical outputs; saves ~67 MB/step of dead HBM writes
+    # across 57 skip_topk layers at decode B24.
+    "TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y": env_bool("TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y"),
     # Skip O(prompt_len) host copies of already-computed prompt tokens in
     # InputBatch.add_request / swap_states / condense when no penalties, prompt
     # logprobs, prompt embeddings, or host-context draft proposers are active,

@@ -260,6 +260,40 @@ def _standalone_prequant_fused_qb_absorb_jax(
     return ql_nope, q_pe
 
 
+def _overlap_fused_prequant_qb_absorb_jax(
+    q_q: jax.Array,
+    q_scale: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """`TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB` Stage-1 overlap (prequantized q_c):
+    returns `(q_pe, ql_nope)` to match `(q_out, ql_nope)` of the indexer op."""
+    ql_nope, q_pe = _standalone_prequant_fused_qb_absorb_jax(
+        q_q, q_scale, w_qb, s_qb, w_uk_t, flat_out=False
+    )
+    return q_pe, ql_nope
+
+
+def _overlap_fused_xla_qb_absorb_jax(
+    q_c: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """`TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB` Stage-1 overlap (bf16 q_c):
+    quantizes q_c then runs fused q_b + W_UK absorb, returning `(q_pe, ql_nope)`."""
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+    )
+
+    q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+    ql_nope, q_pe = _standalone_prequant_fused_qb_absorb_jax(
+        q_q, q_scale, w_qb, s_qb, w_uk_t, flat_out=False
+    )
+    return q_pe, ql_nope
+
+
 def _standalone_prequant_fused_qb_absorb_flat_jax(
     q_q: jax.Array,
     q_scale: jax.Array,
@@ -1100,7 +1134,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     qb_overlap=True,
                 )
             if use_qb_absorb_overlap:
-                for qb_mode in ("prequant", "pallas", "pallas_hbm", "xla"):
+                qb_modes: tuple[str, ...] = ("prequant", "pallas", "pallas_hbm", "xla")
+                if envs.TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB:
+                    qb_modes = (*qb_modes, "fused_prequant", "fused_xla")
+                for qb_mode in qb_modes:
                     self.topk_op_dcp_qb_absorb[qb_mode] = (
                         self._build_streamidx_dcp_qb_absorb_op(
                             dcp_size, interleave_size, qb_mode
@@ -1795,13 +1832,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         use_lane = bool(small_ag or a2a_small_coll)
         lane_tensor = dcp_lane_operand() if use_lane else None
         k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
-        is_prequant = qb_mode == "prequant"
+        is_fused = qb_mode in ("fused_prequant", "fused_xla")
+        is_prequant = qb_mode in ("prequant", "fused_prequant")
 
         qb_fn = {
             "prequant": _prequantized_matmul_jax,
             "pallas": _fp8_linear_pallas_jax,
             "pallas_hbm": _fp8_linear_pallas_hbm_pinned_jax,
             "xla": _quantized_matmul_jax,
+            "fused_prequant": _overlap_fused_prequant_qb_absorb_jax,
+            "fused_xla": _overlap_fused_xla_qb_absorb_jax,
         }[qb_mode]
 
         def _absorb_fn(
@@ -1914,9 +1954,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
                 overlap_fn=qb_fn,
-                overlap_args=ov_args,
-                merge_overlap_fn=_absorb_fn,
-                merge_overlap_args=(w_uk_t,),
+                overlap_args=(*ov_args, w_uk_t) if is_fused else ov_args,
+                merge_overlap_fn=None if is_fused else _absorb_fn,
+                merge_overlap_args=() if is_fused else (w_uk_t,),
                 overlap_pin_max_tokens=pin_max_tokens,
                 overlap_out_specs=(replicated, replicated),
             )
@@ -2169,7 +2209,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             if is_prequant:
                 qb_xq, _, qb_w, _, w_uk_t = rest[:5]
                 q_out = weights.new_empty(
-                    (qb_xq.shape[0], qb_w.shape[1]), dtype=torch.bfloat16
+                    (qb_xq.shape[0], w_uk_t.shape[0], HEAD_TAIL_LANES)
+                    if is_fused
+                    else (qb_xq.shape[0], qb_w.shape[1]),
+                    dtype=torch.bfloat16,
                 )
                 ql_nope = weights.new_empty(
                     (qb_xq.shape[0], w_uk_t.shape[0], w_uk_t.shape[2]),
@@ -2177,7 +2220,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 )
             else:
                 qb_x, qb_w, _, w_uk_t = rest[:4]
-                q_out = qb_x.new_empty((qb_x.shape[0], qb_w.shape[1]))
+                q_out = qb_x.new_empty(
+                    (qb_x.shape[0], w_uk_t.shape[0], HEAD_TAIL_LANES)
+                    if is_fused
+                    else (qb_x.shape[0], qb_w.shape[1])
+                )
                 ql_nope = qb_x.new_empty(
                     (qb_x.shape[0], w_uk_t.shape[0], w_uk_t.shape[2])
                 )
@@ -2538,6 +2585,7 @@ class VllmTPUIndexer(Indexer):
         q_index: torch.Tensor | None = None,
         w_uk_t: torch.Tensor | None = None,
         q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        fused_qb_absorb: bool = False,
     ) -> (
         torch.Tensor
         | tuple[torch.Tensor, torch.Tensor | None]
@@ -2551,6 +2599,9 @@ class VllmTPUIndexer(Indexer):
         top-k op's merge wait and return `(topk, q, ql_nope)`; `q` and `ql_nope`
         are None where the op could not take it. When `q_c_fp8` is provided
         (TPU_FUSED_NORM_QKVA), `q_b` uses `_prequantized_matmul_jax` directly.
+        When `fused_qb_absorb` is True (TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB),
+        runs the fused `q_b + W_UK absorb` Pallas kernel in Stage-1 and returns
+        `([T, H, 128] q_pe, [T, H, 512] ql_nope)`.
 
         `kw` (TPU_PREFILL_SEQ_PARALLEL): `wk_weights_proj` of every token of
         the step, computed by the caller; `hidden_states` then holds only this
@@ -2597,6 +2648,7 @@ class VllmTPUIndexer(Indexer):
                 q_b_layer,
                 w_uk_t=w_uk_t,
                 q_c_fp8=q_c_fp8,
+                fused_qb_absorb=fused_qb_absorb,
             )
         if permuted and rope_half_split_leading_supported(rotary_emb):
             # Half-split columns: rope the whole head in place, no split/cat.
@@ -2645,6 +2697,7 @@ class VllmTPUIndexer(Indexer):
             q_b_layer,
             w_uk_t=w_uk_t,
             q_c_fp8=q_c_fp8,
+            fused_qb_absorb=fused_qb_absorb,
         )
 
     def _finish_forward(
@@ -2659,6 +2712,7 @@ class VllmTPUIndexer(Indexer):
         *,
         w_uk_t=None,
         q_c_fp8=None,
+        fused_qb_absorb: bool = False,
     ):
         # q_scale is fp32, so fold it in and cast back: the kernel expects the
         # weights in the activation dtype.
@@ -2675,7 +2729,12 @@ class VllmTPUIndexer(Indexer):
             if operands is None:
                 return self.indexer_op(hidden_states, q_fp8, k, weights), None, None
             qb_w, qb_s, qb_mode = operands
-            if qb_mode == "prequant":
+            if fused_qb_absorb:
+                if qb_mode == "prequant":
+                    qb_mode = "fused_prequant"
+                elif qb_mode in ("pallas", "pallas_hbm", "xla") and qb_s.dim() == 1:
+                    qb_mode = "fused_xla"
+            if qb_mode in ("prequant", "fused_prequant"):
                 assert q_c_fp8 is not None
                 qb_xq, qb_xs = q_c_fp8
                 qba_args: tuple[torch.Tensor, ...] = (qb_xq, qb_xs, qb_w, qb_s, w_uk_t)
@@ -3777,6 +3836,19 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     w_uk_t_ov = _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
                 if w_uk_t_ov is not None:
                     assert self.indexer is not None
+                    fused_ov_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS or 16
+                    use_fused_ov = (
+                        envs.TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB
+                        and self.dcp_q_replicate
+                        and getattr(self, "decode_prologue", False)
+                        and getattr(self, "_rope_neox_permuted", False)
+                        and self.qk_head_dim % 128 == 0
+                        and vllm_compilation_backends.model_tag == "backbone"
+                        and q_c is not None
+                        and q_c.device.type == "tpu"
+                        and q_c.dim() == 2
+                        and q_c.shape[0] > envs.bucket_gate_edge(fused_ov_min)
+                    )
                     early_topk, q, ql_nope_absorbed = self.indexer(
                         hidden_states,
                         q_c,
@@ -3785,6 +3857,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         q_b_layer=self.q_b_proj,
                         w_uk_t=w_uk_t_ov,
                         q_c_fp8=q_c_fp8,
+                        fused_qb_absorb=use_fused_ov,
                         **index_kw,
                     )
                     if q is None:

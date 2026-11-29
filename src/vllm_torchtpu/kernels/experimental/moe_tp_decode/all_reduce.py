@@ -139,6 +139,7 @@ class AllReduceSpec:
     rs_pair_rows: int = 0  # 0, tile_rows or m: fewest rows RS'd by chip pairs
     wire: str = "bf16"  # Stage-2 inter-chip RS wire ("bf16", "int16", "int8")
     fast_pairs: bool = False  # pipelined whole-chunk chip-paired RS+AG
+    fast_pairs_halves: bool = False  # 2-half pipelined RS+AG overlap
 
     @property
     def chunk(self) -> int:
@@ -181,6 +182,7 @@ def make_spec(
     rs_pair_rows: int = 0,
     wire: str = "bf16",
     fast_pairs: bool = False,
+    fast_pairs_halves: bool | None = None,
 ) -> AllReduceSpec:
     """pair_rows: the trim and full paths that exchange at least this many
     rows all-gather by chip pairs (0: none). piece_rows: the trim and full
@@ -191,7 +193,8 @@ def make_spec(
     fast_pairs: when rs_pair_rows is active, pipeline Stage-1 mate recv ->
     Stage-2 inter-chip RS per chip, keep own-chip pair sum in f32 without
     local quant/DMA/dequant, and run whole-chunk chip-paired AG with batched
-    single-semaphore RS receive."""
+    single-semaphore RS receive. fast_pairs_halves: overlap Half-0 AG with
+    Half-1 Stage-2 RS when a chunk splits evenly into two lane-aligned halves."""
     w_norm = _norm_wire(wire)
     info = pltpu.get_tpu_info()
     if not supported(n, m, h, info):
@@ -216,6 +219,16 @@ def make_spec(
         rs_pair_rows = tile_rows if rs_pair_rows <= tile_rows else m
     use_fast_pairs = bool(fast_pairs) and rs_pair_rows > 0
     lane_groups = h // n // info.num_lanes
+    if fast_pairs_halves is None:
+        from vllm_torchtpu import envs
+
+        fast_pairs_halves = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES)
+    use_fast_pairs_halves = (
+        use_fast_pairs
+        and bool(fast_pairs_halves)
+        and lane_groups >= 2
+        and lane_groups % 2 == 0
+    )
     if not 0 < piece_rows <= m or lane_groups < 2:
         piece_rows = 0
     else:
@@ -236,6 +249,7 @@ def make_spec(
         rs_pair_rows,
         w_norm,
         use_fast_pairs,
+        use_fast_pairs_halves,
     )
 
 
@@ -248,7 +262,7 @@ def kernel_name(spec: AllReduceSpec) -> str:
             else f"-rspairs_{spec.rs_pair_rows}_{spec.wire}"
         )
         if spec.fast_pairs:
-            tag += "_fp"
+            tag += "_fp_h2" if spec.fast_pairs_halves else "_fp"
         name += tag
     if spec.pair_rows:
         name += f"-pairs_{spec.pair_rows}"
@@ -330,9 +344,11 @@ def scratch_shapes(spec: AllReduceSpec) -> list:
     rs_recv, ag_send: n semaphores each (with pieces, rs_recv's first
     lane_groups count the pieces); ag_recv: n, or with pieces one per (owner,
     piece) for the chip-pair forwards, the first n per sender for the flat
-    all-gather."""
+    all-gather; with fast_pairs_halves, at least 2*n for the two halves."""
     n, m, w = spec.n, spec.m, spec.chunk
     ag_recv = n * spec.lane_groups if _needs_pieced_ag_recv(spec) else n
+    if spec.fast_pairs_halves:
+        ag_recv = max(ag_recv, 2 * n)
     recv = [pltpu.VMEM(_flat_recv_shape(spec), BF16)] if _needs_flat_recv(spec) else []
     fold = (
         [pltpu.VMEM((spec.tile_rows, spec.h // spec.lane_groups), BF16)]
@@ -1156,6 +1172,173 @@ def _exchange_fast_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
         copy.wait_send()
 
 
+def _exchange_fast_pairs_halves(spec, me, buf, rows, cols, s, stage_chunk=None):
+    """2-half pipelined `_exchange_fast_pairs`: splits each rank's `cw`-column
+    chunk into two lane-aligned halves (`cw_h = cw // 2`) across Stage-2 RS and
+    AllGather so Half-0 AG overlaps Half-1 Stage-2 RS on ICI. Bit-identical
+    across bf16, int16, and int8 wires (per-column encoding/reduction)."""
+    n, cw = spec.n, cols // spec.n
+    cw_h = cw // 2
+    chips = n // 2
+    parity = lax.rem(me, 2)
+    chip = lax.div(me, 2)
+    mate = lax.bitwise_xor(me, 1)
+    _, hdr_rows, m_pad = _wire_rows(spec.wire, rows)
+    cs_total_rows = hdr_rows + m_pad
+
+    def chunk(t):
+        return _cols(buf, t, cw)
+
+    def chunk_h(t, h_idx):
+        return buf.at[
+            :, pl.ds(pl.multiple_of(t * cw + h_idx * cw_h, spec.lanes), cw_h)
+        ]
+
+    def put_ag(src, t, owner, h_idx):
+        sem_idx = h_idx * n + owner
+        copy = pltpu.make_async_remote_copy(
+            src,
+            chunk_h(owner, h_idx),
+            s["ag_send"].at[h_idx],
+            s["ag_recv"].at[sem_idx],
+            device_id=(t,),
+            device_id_type=_MESH,
+        )
+        copy.start()
+        return copy
+
+    def land_ag(q, h_idx):
+        sem_idx = h_idx * n + q
+        c = chunk_h(q, h_idx)
+        pltpu.make_async_copy(c, c, s["ag_recv"].at[sem_idx]).wait_recv()
+
+    # 1. Stage-1 intra-chip mate sends (remote chips first, own chip last).
+    mate_sends = []
+    for step in range(1, chips):
+        to = lax.rem(chip + step, chips)
+        opp_col = 2 * to + (1 - parity)
+        if stage_chunk is not None:
+            stage_chunk(opp_col)
+        dst = s["mates"].at[step - 1, pl.ds(0, rows), pl.ds(0, cw)]
+        copy = pltpu.make_async_remote_copy(
+            chunk(opp_col),
+            dst,
+            s["mate_send"].at[0],
+            s["mate_recv"].at[step - 1],
+            device_id=(mate,),
+            device_id_type=_MESH,
+        )
+        copy.start()
+        mate_sends.append(copy)
+    if stage_chunk is not None:
+        stage_chunk(mate)
+    own_mate_dst = s["mates"].at[chips - 1, pl.ds(0, rows), pl.ds(0, cw)]
+    own_mate_copy = pltpu.make_async_remote_copy(
+        chunk(mate),
+        own_mate_dst,
+        s["mate_send"].at[0],
+        s["mate_recv"].at[chips - 1],
+        device_id=(mate,),
+        device_id_type=_MESH,
+    )
+    own_mate_copy.start()
+    mate_sends.append(own_mate_copy)
+
+    # 2. Pipeline mate recv -> encode -> launch ALL Half-0 Stage-2 RS first so
+    #    Half-0 lands across ICI ahead of Half-1, then launch all Half-1 RS.
+    rs_sends = []
+    half1_meta = []
+    for step in range(1, chips):
+        to = lax.rem(chip + step, chips)
+        my_col = 2 * to + parity
+        if stage_chunk is not None:
+            stage_chunk(my_col)
+        mv = s["mates"].at[step - 1, pl.ds(0, rows), pl.ds(0, cw)]
+        pltpu.make_async_copy(mv, mv, s["mate_recv"].at[step - 1]).wait_recv()
+        cs = s["chip_sums"].at[step - 1]
+        _encode_chip_sum(spec, rows, cw, chunk(my_col), mv, cs)
+        target = 2 * to + parity
+        rs0 = pltpu.make_async_remote_copy(
+            cs.at[pl.ds(0, cs_total_rows), pl.ds(0, cw_h)],
+            s["slices"].at[step - 1, pl.ds(0, cs_total_rows), pl.ds(0, cw_h)],
+            s["rs_send"].at[0],
+            s["rs_recv"].at[0],
+            device_id=(target,),
+            device_id_type=_MESH,
+        )
+        rs0.start()
+        rs_sends.append(rs0)
+        half1_meta.append((step - 1, target))
+
+    for slot_idx, target in half1_meta:
+        cs = s["chip_sums"].at[slot_idx]
+        rs1 = pltpu.make_async_remote_copy(
+            cs.at[pl.ds(0, cs_total_rows), pl.ds(cw_h, cw_h)],
+            s["slices"].at[slot_idx, pl.ds(0, cs_total_rows), pl.ds(cw_h, cw_h)],
+            s["rs_send"].at[1],
+            s["rs_recv"].at[1],
+            device_id=(target,),
+            device_id_type=_MESH,
+        )
+        rs1.start()
+        rs_sends.append(rs1)
+
+    # 3. Own chip pair sum stays in f32 while Stage-2 RS DMAs fly across ICI.
+    if stage_chunk is not None:
+        stage_chunk(me)
+    mv_own = s["mates"].at[chips - 1, pl.ds(0, rows), pl.ds(0, cw)]
+    pltpu.make_async_copy(mv_own, mv_own, s["mate_recv"].at[chips - 1]).wait_recv()
+    acc = chunk(me)[...].astype(F32) + mv_own[...].astype(F32)
+    if spec.wire == "bf16":
+        acc = acc.astype(BF16).astype(F32)
+    acc_0 = acc[:, :cw_h]
+    acc_1 = acc[:, cw_h:]
+
+    # 4. Drain Stage-1 mate sends before AG writes into buf.
+    for copy in mate_sends:
+        copy.wait_send()
+
+    # 5. Half-0 Stage-2 RS wait -> reduce -> launch Half-0 AG immediately while
+    #    Half-1 Stage-2 RS is still flying over ICI.
+    if chips > 1:
+        s0 = s["slices"].at[:, pl.ds(0, cs_total_rows), pl.ds(0, cw_h)]
+        pltpu.make_async_copy(s0, s0, s["rs_recv"].at[0]).wait_recv()
+        acc_0 = acc_0 + _sum_chip_slices(spec, chips - 1, rows, 0, cw_h, s["slices"])
+    red0_val = acc_0.astype(BF16)
+    red0 = s["red"].at[pl.ds(0, rows), pl.ds(0, cw_h)]
+    red0[...] = red0_val
+    chunk_h(me, 0)[...] = red0_val
+    ag = [put_ag(red0, lax.rem(me + 2 * k, n), me, 0) for k in range(1, chips)]
+    ag.append(put_ag(red0, mate, me, 0))
+
+    # 6. Half-1 Stage-2 RS wait -> reduce -> launch Half-1 AG.
+    if chips > 1:
+        s1 = s["slices"].at[:, pl.ds(0, cs_total_rows), pl.ds(cw_h, cw_h)]
+        pltpu.make_async_copy(s1, s1, s["rs_recv"].at[1]).wait_recv()
+        acc_1 = acc_1 + _sum_chip_slices(
+            spec, chips - 1, rows, cw_h, cw_h, s["slices"]
+        )
+    red1_val = acc_1.astype(BF16)
+    red1 = s["red"].at[pl.ds(0, rows), pl.ds(cw_h, cw_h)]
+    red1[...] = red1_val
+    chunk_h(me, 1)[...] = red1_val
+    for k in range(1, chips):
+        ag.append(put_ag(red1, lax.rem(me + 2 * k, n), me, 1))
+    ag.append(put_ag(red1, mate, me, 1))
+
+    # 7. Eager mate forwarding (Half-0 first, then Half-1) and drain.
+    for h_idx in (0, 1):
+        for k in range(1, chips):
+            q = lax.rem(me + (n - 2 * k), n)
+            land_ag(q, h_idx)
+            ag.append(put_ag(chunk_h(q, h_idx), mate, q, h_idx))
+    for h_idx in (0, 1):
+        for k in range(chips):
+            land_ag(lax.rem(mate + (n - 2 * k), n), h_idx)
+    for copy in (*rs_sends, *ag):
+        copy.wait_send()
+
+
 def _run_path(
     spec, kind, me, nv, partial, out_ref, s, barrier, stage_all=None, stage_chunk=None
 ):
@@ -1183,17 +1366,22 @@ def _run_path(
     rows, cols = (m if kind == "full" else tr), h
     buf = out_ref if rows == m else out_ref.at[pl.ds(0, rows)]
     if spec.fast_pairs and spec.rs_pairs(rows):
+        fp_exchange = (
+            _exchange_fast_pairs_halves
+            if spec.fast_pairs_halves
+            else _exchange_fast_pairs
+        )
         if partial is not None:
             _stage_rows(out_ref, partial, nv)
             pl.semaphore_wait(barrier, spec.n)
-            _exchange_fast_pairs(spec, me, buf, rows, cols, s)
+            fp_exchange(spec, me, buf, rows, cols, s)
         elif stage_chunk is not None:
             pl.semaphore_wait(barrier, spec.n)
             if rows < m:
                 out_ref[pl.ds(rows, m - rows), :] = jnp.zeros(
                     (m - rows, h), out_ref.dtype
                 )
-            _exchange_fast_pairs(
+            fp_exchange(
                 spec,
                 me,
                 buf,
@@ -1206,7 +1394,7 @@ def _run_path(
             if stage_all is not None:
                 stage_all()
             pl.semaphore_wait(barrier, spec.n)
-            _exchange_fast_pairs(spec, me, buf, rows, cols, s)
+            fp_exchange(spec, me, buf, rows, cols, s)
         return
 
     if partial is not None:

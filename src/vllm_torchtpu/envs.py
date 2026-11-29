@@ -436,8 +436,11 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_COMPACT: bool = False
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 64
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS: int = 32
+    TPU_MOE_TP_DECODE_NVFP4_FAST_RING: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_SMEM_COEFF: bool = False
     TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK: int = 2048
     TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
+    TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
     TPU_FUSED_OPROJ_AR_WIRE: str = "bf16"
@@ -3299,6 +3302,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
                 )
             )
         )
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: deeper weight ring (up to 6 slots
+    # via bf16 shared scratch) and early weight-ring priming before slot-table
+    # construction. Keeps the single top-of-loop wait; bit-identical (0 ULP).
+    "TPU_MOE_TP_DECODE_NVFP4_FAST_RING": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_FAST_RING", default=False
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL and COMPACT: precompute each local
+    # expert's compact slab routing coefficients into SMEM alongside the slot
+    # table so routed experts skip copying and scanning full routing rows.
+    # Bit-identical (0 ULP).
+    "TPU_MOE_TP_DECODE_NVFP4_SMEM_COEFF": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_SMEM_COEFF", default=False
+    ),
+    # With TPU_MOE_TP_DECODE_AR_FAST_PAIRS: pipeline the chunk's two halves
+    # across Stage-2 RS and AllGather so Half-0 AG overlaps Half-1 Stage-2 RS.
+    # Bit-identical (0 ULP).
+    "TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES": env_bool(
+        "TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES", default=False
     ),
     # With USE_MOE_TP_DECODE_NVFP4_KERNEL: output column chunk width of the
     # routed w2 down-projection matmul (positive multiple of 128; default 2048;

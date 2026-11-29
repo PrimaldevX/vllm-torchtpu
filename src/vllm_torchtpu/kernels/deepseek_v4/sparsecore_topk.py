@@ -126,6 +126,8 @@ def _topk_body(
     merge_coop_dcp: int = 0,
     row_stride: int | None = None,
     lengths_vmem: Any = None,
+    wave_start: Any = 0,
+    wave_count: int | None = None,
 ):
     dcp_merge = local_idxs_hbm is not None
     if rank_major_dcp:
@@ -1129,12 +1131,15 @@ def _topk_body(
         def _():
             slice_copy(wave, off, lo, words).start()
 
+    w0 = jnp.int32(wave_start)
+    w_end = w0 + jnp.int32(num_waves if wave_count is None else wave_count)
+
     def wave_body(wave, off):
         """One wave whose part sits at `off`; returns where the next one goes."""
         off = pl.multiple_of(off, LANES)
         row_len, busy, part, lo, words = wave_info(wave)
-        has_next = wave + 1 < num_waves
-        next_words = wave_info(jnp.minimum(wave + 1, num_waves - 1))[4]
+        has_next = wave + 1 < w_end
+        next_words = wave_info(jnp.minimum(wave + 1, w_end - 1))[4]
         # Double-buffering is decided per wave from the parts' real lengths,
         # not once from the width n. The buffer is two halves of `half` words
         # (MAX_SLICE_WORDS once n is wide), and `off` says which half holds
@@ -1182,8 +1187,8 @@ def _topk_body(
         pl.when(has_next & ~early)(functools.partial(start_fetch, wave + 1, next_off))
         return next_off
 
-    start_fetch(jnp.int32(0), jnp.int32(0))
-    lax.fori_loop(0, num_waves, wave_body, jnp.int32(0))
+    start_fetch(w0, jnp.int32(0))
+    lax.fori_loop(w0, w_end, wave_body, jnp.int32(0))
 
 
 def _one_subcore_when_rows_fit(
@@ -1194,9 +1199,17 @@ def _one_subcore_when_rows_fit(
     capacity: int,
     one_subcore,
     split,
+    per_block: bool = False,
+    p_split: int = 1,
 ):
     """Runs the P = 1 body `one_subcore` when no row of the call is longer
     than `capacity` words, and the P > 1 body `split` otherwise.
+
+    When `per_block` is True and `num_rows > 32`, a call with at least one long
+    row dispatches each 32-row block independently (running barrier-free 1-wave
+    P = 1 on blocks whose rows all fit and P > 1 only on blocks with a long
+    row), while keeping the full multi-wave double-buffered P = 1 fast path
+    whenever no row exceeds `capacity`.
 
     The row lengths land in the last scratch buffer, which both bodies read
     instead of copying them again. Every subcore counts the same lengths, so
@@ -1218,7 +1231,49 @@ def _one_subcore_when_rows_fit(
         body(scores_hbm, lengths_hbm, *refs, lengths_vmem=lengths_vmem)
 
     pl.when(long_rows == 0)(functools.partial(run, one_subcore))
-    pl.when(long_rows > 0)(functools.partial(run, split))
+    num_blocks = num_rows // 32
+    if per_block and num_blocks > 1:
+
+        def run_per_block():
+            def block_body(blk, carry):
+                off0 = pl.multiple_of(blk * 32, LANES)
+                off1 = pl.multiple_of(blk * 32 + LANES, LANES)
+                l0 = lengths_vmem[pl.ds(off0, LANES)]
+                l1 = lengths_vmem[pl.ds(off1, LANES)]
+                blk_long = (
+                    plsc.all_reduce_population_count(l0 > capacity)[0]
+                    + plsc.all_reduce_population_count(l1 > capacity)[0]
+                )
+
+                def run_one():
+                    one_subcore(
+                        scores_hbm,
+                        lengths_hbm,
+                        *refs,
+                        lengths_vmem=lengths_vmem,
+                        wave_start=blk,
+                        wave_count=1,
+                    )
+
+                def run_split():
+                    split(
+                        scores_hbm,
+                        lengths_hbm,
+                        *refs,
+                        lengths_vmem=lengths_vmem,
+                        wave_start=blk * p_split,
+                        wave_count=p_split,
+                    )
+
+                pl.when(blk_long == 0)(run_one)
+                pl.when(blk_long > 0)(run_split)
+                return carry
+
+            lax.fori_loop(0, num_blocks, block_body, jnp.int32(0))
+
+        pl.when(long_rows > 0)(run_per_block)
+    else:
+        pl.when(long_rows > 0)(functools.partial(run, split))
 
 
 # (b, n, p) shapes on which TPU_SC_TOPK_COOP_V2 is proven bitwise on hardware:
@@ -1269,6 +1324,7 @@ def _sc_topk_direct(
     rank_major_dcp: int = 0,
     coop_v2: bool = False,
     one_subcore_capacity: int = 0,
+    per_block_one_subcore: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -1445,6 +1501,7 @@ def _sc_topk_direct(
             *scratch_types,
             pltpu.VMEM((length_rows + LANES,), jnp.int32),  # the row lengths
         )
+        use_per_block = bool(per_block_one_subcore) and one_subcore_waves > 1
         body_fn = functools.partial(
             _one_subcore_when_rows_fit,
             num_rows=length_rows,
@@ -1462,8 +1519,12 @@ def _sc_topk_direct(
                 row_stride=p * slice_len,
             ),
             split=body_fn,
+            per_block=use_per_block,
+            p_split=p,
         )
         name += f"_p1upto{one_subcore_capacity}"
+        if use_per_block:
+            name += "_pblk"
 
     # TPU_SC_TOPK_COST_BYTES: a cost hint for XLA's latency-hiding scheduler on
     # decode-sized calls (b <= 32), which otherwise sizes the SparseCore call's
@@ -1561,6 +1622,7 @@ def _one_subcore_capacity(b: int, n: int, k: int, capacity: int) -> int:
         "return_scores",
         "coop_v2",
         "one_subcore_capacity",
+        "per_block_one_subcore",
     ),
 )
 def sparsecore_topk(
@@ -1573,6 +1635,7 @@ def sparsecore_topk(
     return_scores: bool = False,
     coop_v2: bool | None = None,
     one_subcore_capacity: int | None = None,
+    per_block_one_subcore: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
 
@@ -1611,6 +1674,8 @@ def sparsecore_topk(
         coop_v2 = envs.TPU_SC_TOPK_COOP_V2
     if one_subcore_capacity is None:
         one_subcore_capacity = envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY
+    if per_block_one_subcore is None:
+        per_block_one_subcore = envs.TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE
     p = _pick_partition(b, n, k)
     return _sc_topk_direct(
         scores,
@@ -1622,6 +1687,7 @@ def sparsecore_topk(
         scheduling_group_id=scheduling_group_id,
         coop_v2=coop_v2,
         one_subcore_capacity=_one_subcore_capacity(b, n, k, one_subcore_capacity),
+        per_block_one_subcore=bool(per_block_one_subcore),
     )
 
 

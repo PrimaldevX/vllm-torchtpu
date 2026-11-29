@@ -4877,12 +4877,13 @@ def sparse_ragged_paged_attention(
             and lse_lane_dense
             and not lse_fill
             and not send_world
-            and kv_write is None
             and q.shape[0] % q_sublane_tile == 0
             and uniform_chunk % q_sublane_tile == 0
             and actual_num_q_heads % 8 == 0
+            and (num_chunks == 1 or kv_write is None)
         ):
-            piece_rows = q.shape[0]
+            if num_chunks > 1:
+                piece_rows = q.shape[0]
         else:
             q = q.reshape(q.shape[0], actual_num_q_heads, actual_head_dim)
     out_vmem_applies = (

@@ -253,6 +253,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
+    TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE: bool = False
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -415,6 +416,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
+    TPU_DECODE_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
@@ -2327,6 +2329,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY": env_nonnegative_int(
         "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY", 0
     ),
+    # With TPU_SC_TOPK_ONE_SUBCORE_CAPACITY > 0 on multi-block calls (b > 32):
+    # when any row exceeds capacity, dispatch per 32-row block instead of
+    # demoting the entire batch to p > 1. Blocks whose 32 rows all fit within
+    # capacity still run barrier-free 1-wave p = 1; only blocks containing a
+    # long row run p > 1. Bitwise identical.
+    "TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE": env_bool(
+        "TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE", default=False
+    ),
     # sparsecore_topk_dcp: after each level's histogram exchange, every vector
     # subcore of the owner rank sums and picks the bucket of its share of the
     # owned rows (row i on subcore i % 16), instead of the owner subcore doing
@@ -3143,6 +3153,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # HBM and running XLA's absorb_q. Indexer-overlapped layers stay untouched.
     "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
         "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
+    ),
+    # With TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS > 0 on sparse DCP MLA layers
+    # with query replication (FP8 and turboquant_4bit_nc KV caches): emit flat
+    # 2D absorbed q_nope ([T, H * kv_lora_rank]) and 128-lane q_pe ([T, H * 128])
+    # directly from fused_qb_absorb (skipping in-kernel 3D einshape("htd->thd"))
+    # and stage per 16-token step inside sparse_ragged_paged_attention. Bit-identical.
+    "TPU_DECODE_FUSED_QB_ABSORB_FLAT_Q": env_bool(
+        "TPU_DECODE_FUSED_QB_ABSORB_FLAT_Q", default=False
     ),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
     # inside the rotated reduce-scatter kernel, each row block computed in the

@@ -1134,6 +1134,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     qb_overlap=True,
                 )
             if use_qb_absorb_overlap:
+                a2a_small_coll = envs.TPU_DCP_INDEXER_A2A_SMALL_COLL
+                rank_operand = bool(envs.TPU_DCP_RANK_OPERAND or a2a_small_coll)
+                small_ag = bool(
+                    envs.TPU_DCP_INDEXER_SMALL_AG
+                    and envs.TPU_SC_TOPK_DCP_MERGE_FLAT
+                    and rank_operand
+                )
+                use_lane = bool(small_ag or a2a_small_coll)
+                self._dcp_qba_rank_tensor = dcp_rank_operand() if rank_operand else None
+                self._dcp_qba_lane_tensor = dcp_lane_operand() if use_lane else None
                 qb_modes: tuple[str, ...] = ("prequant", "pallas", "pallas_hbm", "xla")
                 if envs.TPU_INDEXER_OVERLAP_FUSED_QB_ABSORB:
                     qb_modes = (*qb_modes, "fused_prequant", "fused_xla")
@@ -1823,14 +1833,12 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
         rank_operand = bool(envs.TPU_DCP_RANK_OPERAND or a2a_small_coll)
-        rank_tensor = dcp_rank_operand() if rank_operand else None
         small_ag = bool(
             envs.TPU_DCP_INDEXER_SMALL_AG
             and envs.TPU_SC_TOPK_DCP_MERGE_FLAT
             and rank_operand
         )
         use_lane = bool(small_ag or a2a_small_coll)
-        lane_tensor = dcp_lane_operand() if use_lane else None
         k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
         is_fused = qb_mode in ("fused_prequant", "fused_xla")
         is_prequant = qb_mode in ("prequant", "fused_prequant")
@@ -2238,10 +2246,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         jax_op.register_fake(_fake_qba)
 
         def op(*args):
-            if rank_tensor is not None:
-                args = (*args, rank_tensor)
-            if lane_tensor is not None:
-                args = (*args, lane_tensor)
             new_cache, local_topk, q_out, ql_nope = jax_op(*args)
             args[2].copy_(new_cache)
             return local_topk, q_out, ql_nope
@@ -2326,6 +2330,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             qb_mode, qba_args = qb_absorb_overlap
             qba_op = qba_ops.get(qb_mode)
             if qba_op is not None:
+                extra_qba_args = []
+                rank_tensor = getattr(self, "_dcp_qba_rank_tensor", None)
+                if rank_tensor is not None:
+                    extra_qba_args.append(rank_tensor)
+                lane_tensor = getattr(self, "_dcp_qba_lane_tensor", None)
+                if lane_tensor is not None:
+                    extra_qba_args.append(lane_tensor)
                 topk_indices, q_b_out, ql_nope_out = qba_op(
                     q_values.view(torch.uint8),
                     weights,
@@ -2336,6 +2347,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     cu_q_lens,
                     distribution,
                     *qba_args,
+                    *extra_qba_args,
                 )
             elif self.topk_op_dcp is not None:
                 topk_indices = self.topk_op_dcp(

@@ -117,6 +117,32 @@ def shard_columns(
     return torch.index_select(u.view(rows, tp_size, width), 1, rank).view(rows, width)
 
 
+def per_shard_uniform(
+    shape: tuple[int, int],
+    vocab_start: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    """Draw [rows, V/tp] uniforms in (0, 1) decorrelated across TP ranks.
+
+    Every TP rank shares the same default RNG state so compiled graphs match
+    across ranks (required by precompile peer replay). Salting the 24-bit
+    integer draw with ``vocab_start`` through Murmur3 ``fmix32`` gives every
+    rank an independent uniform shard without generating a full [rows, V]
+    tensor on every rank.
+    """
+    raw = torch.rand(shape, dtype=torch.float32, device=device)
+    # Use uint32-equivalent logical shifts via bitmasks on signed int32 so TPU
+    # s32 arithmetic matches CPU bit-for-bit.
+    h = (raw * 16777216.0).to(torch.int32)
+    h = h ^ (vocab_start.to(torch.int32) * -1640531527)
+    h = h ^ ((h >> 16) & 0xFFFF)
+    h = h * -2048144789
+    h = h ^ ((h >> 13) & 0x7FFFF)
+    h = h * -1028477387
+    h = h ^ ((h >> 16) & 0xFFFF)
+    return ((h & 0xFFFFFF).to(torch.float32) + 0.5) * (1.0 / 16777216.0)
+
+
 def race_on_shard(
     probs: torch.Tensor,
     kept: torch.Tensor,
@@ -270,6 +296,7 @@ def vocab_parallel_spec_verify(
     bonus_greedy_temperature: float,
     verify_rows: int = 0,
     uniform_slice: bool = False,
+    uniforms_on_shard: bool = False,
 ) -> torch.Tensor:
     """Bonus sampling and draft rejection of one verify chunk from this rank's
     logit shard; the rejection sampler's [requests, max_draft_tokens + 1]
@@ -285,7 +312,8 @@ def vocab_parallel_spec_verify(
       temperatures / top_p: [requests, 1] per request.
       accept_u: [draft slots] uniforms of the accept test.
       recover_u / bonus_u: [draft slots, V] and [requests, V] full-vocabulary
-        uniforms; this rank uses its own columns.
+        uniforms (or [draft slots, V/tp] and [requests, V/tp] when
+        ``uniforms_on_shard`` is True); this rank uses its own columns.
       vocab_start: device int32 scalar, the global id of local column 0.
       num_org_local: local columns that are real vocabulary.
       tp_size: ranks the vocabulary is split over.
@@ -300,6 +328,8 @@ def vocab_parallel_spec_verify(
         uniform columns by a dynamic slice of the last dimension
         (`shard_columns`), before the verify_rows trim of ``recover_u``: a row
         slice of the full draw first would copy the trimmed rows at full width.
+      uniforms_on_shard: static (TPU_SAMPLER_VP_PER_SHARD_RNG); ``recover_u``
+        and ``bonus_u`` are already this rank's [rows, V/tp] draws.
     """
     if verify_rows:
         target_logits_indices = target_logits_indices[:verify_rows]
@@ -307,7 +337,7 @@ def vocab_parallel_spec_verify(
         segment_ids = segment_ids[:verify_rows]
         group_indices = group_indices[:verify_rows]
         accept_u = accept_u[:verify_rows]
-        if not uniform_slice:
+        if not uniform_slice and recover_u.shape[0] > verify_rows:
             recover_u = recover_u[:verify_rows]
     num_slots = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -348,7 +378,7 @@ def vocab_parallel_spec_verify(
         ]
     )
     uniforms = (recover_u, bonus_u)
-    if uniform_slice:
+    if uniform_slice and not uniforms_on_shard:
         width = shard_logits.shape[-1]
         uniforms = (
             shard_columns(recover_u, vocab_start, width, tp_size, True)[:num_slots],
@@ -366,7 +396,7 @@ def vocab_parallel_spec_verify(
         tp_size,
         radix_bits,
         draft_rows=None if synthetic_mode else num_slots,
-        uniforms_on_shard=uniform_slice,
+        uniforms_on_shard=uniform_slice or uniforms_on_shard,
     )
     # The raw argmax of a greedy draft row is its sampled token.
     accepted = accepted_drafts(

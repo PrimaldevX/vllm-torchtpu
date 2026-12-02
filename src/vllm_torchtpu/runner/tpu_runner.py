@@ -112,6 +112,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
 )
 from vllm_torchtpu.layers.adapter.sample.vocab_parallel_verify import (
+    per_shard_uniform,
     vocab_parallel_spec_verify,
 )
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -1047,6 +1048,7 @@ class TPUModelRunner(GPUModelRunner):
         self._vp_target = bool(envs.TPU_SAMPLER_VOCAB_PARALLEL_TARGET)
         self._vp_radix_bits = int(envs.TPU_SAMPLER_VP_RADIX_BITS)
         self._vp_uniform_slice = bool(envs.TPU_SAMPLER_VP_UNIFORM_SLICE)
+        self._vp_per_shard_rng = bool(envs.TPU_SAMPLER_VP_PER_SHARD_RNG)
         self._vp_head: vocab_parallel_target.VocabShardHead | None = None
 
         # TPU async-scheduling state (passed between execute_model and
@@ -4882,6 +4884,7 @@ class TPUModelRunner(GPUModelRunner):
             "radix_bits": self._vp_radix_bits,
             "graph_rng": self._sampler_graph_rng,
             "uniform_slice": self._vp_uniform_slice,
+            "per_shard_rng": self._vp_per_shard_rng,
         }
 
     def sample_tokens(
@@ -8658,6 +8661,7 @@ class TPUModelRunner(GPUModelRunner):
         graph_rng: bool = False,
         verify_rows: int = 0,
         uniform_slice: bool = False,
+        per_shard_rng: bool = False,
     ) -> torch.Tensor:
         """The non-greedy verify of one chunk from this rank's logit shard
         (TPU_SAMPLER_VOCAB_PARALLEL_TARGET); holds TP collectives, so every
@@ -8665,22 +8669,41 @@ class TPUModelRunner(GPUModelRunner):
         TPU_SAMPLER_GRAPH_RNG): draw bonus_u, accept_u and recover_u here from
         the default generator, at the shapes and in the order of the unfused
         path. ``uniform_slice`` (static, TPU_SAMPLER_VP_UNIFORM_SLICE): slice
-        the shard's uniform columns along the last dimension."""
+        the shard's uniform columns along the last dimension.
+        ``per_shard_rng`` (static, TPU_SAMPLER_VP_PER_SHARD_RNG): with
+        ``graph_rng``, draw only this rank's [rows, V/tp] uniforms salted with
+        ``vocab_start``."""
+        use_per_shard_rng = graph_rng and per_shard_rng
         if graph_rng:
             device = shard_logits.device
-            bonus_u = torch.rand(
-                (bonus_logits_indices.shape[0], vocab_size),
-                dtype=torch.float32,
-                device=device,
-            )
-            accept_u = torch.rand(
-                draft_token_ids.shape, dtype=torch.float32, device=device
-            )
-            recover_u = torch.rand(
-                (target_logits_indices.shape[0], vocab_size),
-                dtype=torch.float32,
-                device=device,
-            )
+            if use_per_shard_rng:
+                width = shard_logits.shape[-1]
+                recover_rows = (
+                    verify_rows if verify_rows else target_logits_indices.shape[0]
+                )
+                bonus_u = per_shard_uniform(
+                    (bonus_logits_indices.shape[0], width), vocab_start, device
+                )
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                recover_u = per_shard_uniform(
+                    (recover_rows, width), vocab_start, device
+                )
+            else:
+                bonus_u = torch.rand(
+                    (bonus_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                recover_u = torch.rand(
+                    (target_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
         assert accept_u is not None
         assert recover_u is not None
         assert bonus_u is not None
@@ -8707,6 +8730,7 @@ class TPUModelRunner(GPUModelRunner):
             SAMPLING_EPS,
             verify_rows,
             uniform_slice,
+            use_per_shard_rng,
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)

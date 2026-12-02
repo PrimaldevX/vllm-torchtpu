@@ -230,6 +230,8 @@ def _standalone_prequant_fused_qb_absorb_jax(
     w_qb: jax.Array,
     s_qb: jax.Array,
     w_uk_t: jax.Array,
+    *,
+    flat_out: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Standalone prequantized `q_b_proj + absorb_q_head` for decode/mixed
     non-overlap backbone layers (e.g. `skip_topk`)."""
@@ -243,12 +245,31 @@ def _standalone_prequant_fused_qb_absorb_jax(
     q_s_f32 = q_scale.astype(jnp.float32).reshape(-1)
     s_qb_f32 = s_qb.astype(jnp.float32).reshape(-1)
     w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
-    if can_use_fused_qb_absorb(q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16, min_tokens=16):
-        return fused_qb_absorb(q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16)
+    if can_use_fused_qb_absorb(
+        q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16, min_tokens=16, flat_out=flat_out
+    ):
+        return fused_qb_absorb(
+            q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16, flat_out=flat_out
+        )
     q_proj = xla_prequantized_matmul(
         q_q, q_s_f32.reshape(q_q.shape[0], 1), w_qb, s_qb_f32, jnp.bfloat16
     )
-    return absorb_q_full(q_proj, w_uk_bf16)
+    ql_nope, q_pe = absorb_q_full(q_proj, w_uk_bf16)
+    if flat_out:
+        return ql_nope.reshape(ql_nope.shape[0], -1), q_pe.reshape(q_pe.shape[0], -1)
+    return ql_nope, q_pe
+
+
+def _standalone_prequant_fused_qb_absorb_flat_jax(
+    q_q: jax.Array,
+    q_scale: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return _standalone_prequant_fused_qb_absorb_jax(
+        q_q, q_scale, w_qb, s_qb, w_uk_t, flat_out=True
+    )
 
 
 def _fake_standalone_prequant_fused_qb_absorb(
@@ -267,12 +288,36 @@ def _fake_standalone_prequant_fused_qb_absorb(
     )
 
 
+def _fake_standalone_prequant_fused_qb_absorb_flat(
+    q_q: torch.Tensor,
+    q_scale: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del q_scale, w_qb, s_qb
+    t = q_q.shape[0]
+    heads, _, rank_dim = w_uk_t.shape
+    return (
+        w_uk_t.new_empty((t, heads * rank_dim)),
+        w_uk_t.new_empty((t, heads * HEAD_TAIL_LANES)),
+    )
+
+
 _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP = pallas.jax_op(
     "pallas::mla_standalone_prequant_fused_qb_absorb",
     _standalone_prequant_fused_qb_absorb_jax,
 )
 _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
     _fake_standalone_prequant_fused_qb_absorb
+)
+
+_STANDALONE_PREQUANT_FUSED_QB_ABSORB_FLAT_OP = pallas.jax_op(
+    "pallas::mla_standalone_prequant_fused_qb_absorb_flat",
+    _standalone_prequant_fused_qb_absorb_flat_jax,
+)
+_STANDALONE_PREQUANT_FUSED_QB_ABSORB_FLAT_OP.register_fake(
+    _fake_standalone_prequant_fused_qb_absorb_flat
 )
 
 # Skip indexer scoring when every sequence in the batch is shorter than
@@ -1244,6 +1289,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 verify_share_cfg,
                 envs.TPU_SC_TOPK_COOP_V2,
                 envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
+                envs.TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE,
             ),
             build_op,
         )
@@ -3566,9 +3612,18 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             assert q_c_fp8 is not None
             qb_w, qb_s, _ = operands_dec
             qb_xq, qb_xs = q_c_fp8
-            return _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP(
-                qb_xq, qb_xs, qb_w, qb_s, w_uk_t_dec
+            want_flat = (
+                envs.TPU_DECODE_FUSED_QB_ABSORB_FLAT_Q
+                and bool(getattr(self, "is_sparse", False))
+                and bool(envs.TPU_MLA_SPARSE_SPLIT_Q)
+                and qb_xq.shape[0] % 16 == 0
             )
+            op = (
+                _STANDALONE_PREQUANT_FUSED_QB_ABSORB_FLAT_OP
+                if want_flat
+                else _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP
+            )
+            return op(qb_xq, qb_xs, qb_w, qb_s, w_uk_t_dec)
         qb_slot = getattr(self, "_nq_qb_slot", None)
         if q_c_fp8 is not None and qb_slot is not None:
             # q_b_proj's XLA matmul takes the norm's fp8 q_c.

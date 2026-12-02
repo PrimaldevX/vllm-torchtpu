@@ -100,6 +100,8 @@ class _OpStatics(fp8_decode._OpStatics):
     compact: bool = False
     compact_min_rows: int = 64
     compact_rows: int = 32
+    fast_ring: bool = False
+    smem_coeff: bool = False
     # TPU_MOE_TP_DECODE_NVFP4_DP: number of DP replicas whose tokens and
     # routed/shared partials are fused over the 1-D EP mesh (1 = plain TP/EPxTP).
     dp_size: int = 1
@@ -329,6 +331,8 @@ def _admit(
     compact = bool(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT)
     compact_min_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS)
     compact_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS)
+    fast_ring = bool(envs.TPU_MOE_TP_DECODE_NVFP4_FAST_RING)
+    smem_coeff = bool(envs.TPU_MOE_TP_DECODE_NVFP4_SMEM_COEFF)
     decode_w2_n_chunk = int(envs.TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK) or 2048
     row_buckets = _row_buckets(rows_above_64, dp_size=eff_dp, compact=compact)
     max_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS)
@@ -337,6 +341,8 @@ def _admit(
     )
     if ar_fast_pairs:
         extra_ar["ar_fast_pairs"] = True
+    if fast_ring:
+        extra_ar["fast_ring"] = True
 
     def _can_use_admit(*args, topk: int, n_ranks: int) -> bool:
         def can_use(**schedule) -> bool:
@@ -353,11 +359,11 @@ def _admit(
             )
 
         m = args[0].shape[0]
-        compact_kw = (
-            {"compact": True, "compact_rows": compact_rows}
-            if compact_rows != 32
-            else {"compact": True}
-        )
+        compact_kw: dict[str, Any] = {"compact": True}
+        if compact_rows != 32:
+            compact_kw["compact_rows"] = compact_rows
+        if smem_coeff:
+            compact_kw["smem_coeff"] = True
         return _row_cap_ok(m, max_rows) and (
             can_use() or (compact and m >= compact_min_rows and can_use(**compact_kw))
         )
@@ -429,6 +435,8 @@ def _admit(
             compact=compact,
             compact_min_rows=compact_min_rows,
             compact_rows=compact_rows,
+            fast_ring=fast_ring,
+            smem_coeff=smem_coeff,
             dp_size=eff_dp,
         )
 
@@ -681,6 +689,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     )
     if statics.ar_fast_pairs and statics.rs_pairs:
         extra_ar["ar_fast_pairs"] = True
+    if statics.fast_ring:
+        extra_ar["fast_ring"] = True
 
     def _can_use(
         x, scores, bias, *weights, row_gather: bool = False, compact: bool = False
@@ -690,6 +700,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             extra["compact"] = True
             if statics.compact_rows != 32:
                 extra["compact_rows"] = statics.compact_rows
+            if statics.smem_coeff:
+                extra["smem_coeff"] = True
         return (
             x.shape[0] in row_buckets
             and _row_cap_ok(x.shape[0], statics.max_rows)
@@ -739,6 +751,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             schedule["compact"] = True
             if statics.compact_rows != 32:
                 schedule["compact_rows"] = statics.compact_rows
+            if statics.smem_coeff:
+                schedule["smem_coeff"] = True
         elif row_gather:
             schedule["row_gather"] = True
         return kernel.moe_tp_decode_nvfp4(

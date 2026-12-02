@@ -253,6 +253,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
+    TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE: bool = False
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -415,6 +416,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
+    TPU_DECODE_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
@@ -436,17 +438,22 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_COMPACT: bool = False
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 64
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS: int = 32
+    TPU_MOE_TP_DECODE_NVFP4_FAST_RING: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_SMEM_COEFF: bool = False
     TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK: int = 2048
     TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
+    TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
     TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
     TPU_FUSED_OPROJ_AR_WIRE: str = "bf16"
     TPU_FUSED_OPROJ_AR_FAST_PAIRS: bool = False
+    TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES: bool = False
     TPU_SMALL_ALL_GATHER_CHIP_PAIRS: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_WIRE: str = "bf16"
     TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS: bool = False
+    TPU_DCP_ONLINE_LSE_COMBINE_STREAM: bool = False
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
@@ -2323,6 +2330,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY": env_nonnegative_int(
         "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY", 0
     ),
+    # With TPU_SC_TOPK_ONE_SUBCORE_CAPACITY > 0 on multi-block calls (b > 32):
+    # when any row exceeds capacity, dispatch per 32-row block instead of
+    # demoting the entire batch to p > 1. Blocks whose 32 rows all fit within
+    # capacity still run barrier-free 1-wave p = 1; only blocks containing a
+    # long row run p > 1. Bitwise identical.
+    "TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE": env_bool(
+        "TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE", default=False
+    ),
     # sparsecore_topk_dcp: after each level's histogram exchange, every vector
     # subcore of the owner rank sums and picks the bucket of its share of the
     # owned rows (row i on subcore i % 16), instead of the owner subcore doing
@@ -3140,6 +3155,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
         "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
     ),
+    # With TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS > 0 on sparse DCP MLA layers
+    # with query replication (FP8 and turboquant_4bit_nc KV caches): emit flat
+    # 2D absorbed q_nope ([T, H * kv_lora_rank]) and 128-lane q_pe ([T, H * 128])
+    # directly from fused_qb_absorb (skipping in-kernel 3D einshape("htd->thd"))
+    # and stage per 16-token step inside sparse_ragged_paged_attention. Bit-identical.
+    "TPU_DECODE_FUSED_QB_ABSORB_FLAT_Q": env_bool(
+        "TPU_DECODE_FUSED_QB_ABSORB_FLAT_Q", default=False
+    ),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
     # inside the rotated reduce-scatter kernel, each row block computed in the
     # order it is sent and sent while the next is computed, so the matmul
@@ -3300,6 +3323,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
             )
         )
     ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: deeper weight ring (up to 6 slots
+    # via bf16 shared scratch) and early weight-ring priming before slot-table
+    # construction. Keeps the single top-of-loop wait; bit-identical (0 ULP).
+    "TPU_MOE_TP_DECODE_NVFP4_FAST_RING": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_FAST_RING", default=False
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL and COMPACT: precompute each local
+    # expert's compact slab routing coefficients into SMEM alongside the slot
+    # table so routed experts skip copying and scanning full routing rows.
+    # Bit-identical (0 ULP).
+    "TPU_MOE_TP_DECODE_NVFP4_SMEM_COEFF": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_SMEM_COEFF", default=False
+    ),
+    # With TPU_MOE_TP_DECODE_AR_FAST_PAIRS: pipeline the chunk's two halves
+    # across Stage-2 RS and AllGather so Half-0 AG overlaps Half-1 Stage-2 RS.
+    # Bit-identical (0 ULP).
+    "TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES": env_bool(
+        "TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES", default=False
+    ),
     # With USE_MOE_TP_DECODE_NVFP4_KERNEL: output column chunk width of the
     # routed w2 down-projection matmul (positive multiple of 128; default 2048;
     # 1024 cuts vector-register spills in the 16-row compact slab schedule with
@@ -3345,6 +3387,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FUSED_OPROJ_AR_FAST_PAIRS": env_bool(
         "TPU_FUSED_OPROJ_AR_FAST_PAIRS", default=False
     ),
+    # With TPU_FUSED_OPROJ_AR_FAST_PAIRS: pipeline the two lane-aligned halves
+    # of each output chunk across Stage-2 RS and AllGather so Half-0 AG overlaps
+    # Half-1 Stage-2 RS on ICI. Bit-identical (0 ULP) across bf16/int16/int8.
+    "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES": env_bool(
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES", default=False
+    ),
     # Run the DCP indexer's small_all_gather in 2-stage chip-paired mode on
     # meshes of >= 4 even cores (adjacent rank pairs on the same chip), halving
     # inter-chip ICI bytes with bitwise-identical output.
@@ -3381,6 +3429,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # schedule. Default off.
     "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS": env_bool(
         "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS", default=False
+    ),
+    # Streaming pairs schedule for TPU_DCP_ONLINE_LSE_COMBINE (int8 pairs mode):
+    # keeps the entry barrier unchanged (no barrier skew), prefetches only 2
+    # mate blocks before Stage-1 so remote ICI pushes start earlier while later
+    # mate packs overlap ICI flight, quantizes int8 directly in VREGs into
+    # inline scale headers (dropping chunk_f32 and compacting own-chip scratch),
+    # and uses pure FMA on finite int8 remote slots in the final merge. 0-ULP
+    # bit-identical to the default pairs int8 schedule. Default off.
+    "TPU_DCP_ONLINE_LSE_COMBINE_STREAM": env_bool(
+        "TPU_DCP_ONLINE_LSE_COMBINE_STREAM", default=False
     ),
     # Use the token-major 3D Pallas fused_project_uv kernel inside
     # project_uv_heads when TPU_DCP_MLA_UV_BEFORE_MERGE projects partials

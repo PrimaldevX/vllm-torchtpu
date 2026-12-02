@@ -2358,12 +2358,14 @@ def _ensure_online_lse_combine_op(
         envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS
         or MAX_SINGLE_PASS_TOKENS
     )
-    # The int8 inter-chip wire and fast_pairs schedule exist only in pairs mode.
+    # The int8 inter-chip wire and fast_pairs/stream_pairs schedules exist only in pairs mode.
     wire = (envs.TPU_DCP_ONLINE_LSE_COMBINE_WIRE or "bf16").strip().lower()
     fast_pairs = bool(envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS)
+    stream_pairs = bool(envs.TPU_DCP_ONLINE_LSE_COMBINE_STREAM) and not fast_pairs
     if mode != "pairs":
         wire = "bf16"
         fast_pairs = False
+        stream_pairs = False
 
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
     assert len(lane_axes) <= 1, mesh.axis_names
@@ -2375,7 +2377,16 @@ def _ensure_online_lse_combine_op(
     if multi_lane and _DCP_LANE is None:
         _DCP_LANE = dcp_lane_operand(torch.device("tpu"))
 
-    key = (world, mode, use_live, out_vmem, max_single_pass_tokens, wire, fast_pairs)
+    key = (
+        world,
+        mode,
+        use_live,
+        out_vmem,
+        max_single_pass_tokens,
+        wire,
+        fast_pairs,
+        stream_pairs,
+    )
     cached = _ONLINE_COMBINE_OPS.get(key)
     if cached is not None:
         return cached
@@ -2392,7 +2403,7 @@ def _ensure_online_lse_combine_op(
             vdim,
             mode=mode,
             max_single_pass_tokens=max_single_pass_tokens,
-            fast_pairs=fast_pairs,
+            fast_pairs=fast_pairs or stream_pairs,
         ):
             logger.warning_once(
                 "dcp_online_lse_combine unsupported at trace shape "
@@ -2419,7 +2430,7 @@ def _ensure_online_lse_combine_op(
             mode=mode,
             max_single_pass_tokens=max_single_pass_tokens,
             wire=wire,
-            fast_pairs=fast_pairs,
+            fast_pairs=fast_pairs or stream_pairs,
         ):
             logger.warning_once(
                 "TPU_DCP_ONLINE_LSE_COMBINE_WIRE=%s unsupported at trace shape "
@@ -2445,6 +2456,7 @@ def _ensure_online_lse_combine_op(
             max_single_pass_tokens=max_single_pass_tokens,
             wire=trace_wire,
             fast_pairs=fast_pairs,
+            stream_pairs=stream_pairs,
         )
 
     def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
@@ -2455,6 +2467,7 @@ def _ensure_online_lse_combine_op(
         f"pallas::dcp_online_lse_combine_{mode}_{world}"
         + ("_q8" if wire == "int8" else "")
         + ("_fp" if fast_pairs else "")
+        + ("_st" if stream_pairs else "")
         + ("_live" if use_live else "")
         + ("_ov" if out_vmem else "")
     )

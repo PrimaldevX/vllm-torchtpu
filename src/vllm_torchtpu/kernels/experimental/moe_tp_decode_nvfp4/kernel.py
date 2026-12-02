@@ -120,6 +120,7 @@ _GROUP_COLS = 1024
 _MAX_GROUP = 4
 _NUM_BUFFERS = 4
 _RING_BUFFER_CANDIDATES = (4, 3, 2)
+_RING_BUFFER_CANDIDATES_FAST = (6, 5, 4, 3, 2)
 VMEM_HEADROOM = 1.25
 VMEM_FRACTION = 0.875
 
@@ -169,10 +170,11 @@ def _split_entry(n_valid_ref, rank_ref, e0_ref, *refs, **kwargs):
     return _kernel(_Meta((n_valid_ref, rank_ref, e0_ref)), *refs, **kwargs)
 
 
-def _shared_scratch_dtype(m: int):
-    """Above 128 rows, stage the shared-expert output in bf16 (which _combine
-    immediately rounds to anyway) to keep 192-row row_gather within VMEM."""
-    return jnp.bfloat16 if m > EXTENDED_ROW_BUCKETS[-1] else jnp.float32
+def _shared_scratch_dtype(m: int, fast_ring: bool = False):
+    """Above 128 rows (or under fast_ring), stage the shared-expert output in
+    bf16 (which _combine immediately rounds to anyway) to free VMEM for deeper
+    weight rings with bit-identical output."""
+    return jnp.bfloat16 if (fast_ring or m > EXTENDED_ROW_BUCKETS[-1]) else jnp.float32
 
 
 def _vmem_plan(
@@ -191,6 +193,8 @@ def _vmem_plan(
     compact: bool = False,
     local_experts: int = 0,
     compact_rows: int = _COMPACT_ROWS,
+    fast_ring: bool = False,
+    smem_coeff: bool = False,
 ):
     """(need_bytes, vmem_limit_bytes), or None if limit exceeds budget.
 
@@ -213,12 +217,14 @@ def _vmem_plan(
             nb,
             local_experts,
             compact_rows=compact_rows,
+            fast_ring=fast_ring,
+            smem_coeff=smem_coeff,
         )
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
     f32, bf16, u32 = jnp.float32, jnp.bfloat16, jnp.uint32
     rows = m + _GROUP if row_gather else m
-    shared_dt = _shared_scratch_dtype(m)
+    shared_dt = _shared_scratch_dtype(m, fast_ring=fast_ring)
     fixed = (
         2 * t((m, h), bf16)  # x in, out
         + t((m, e_pad), f32)  # scores
@@ -259,6 +265,18 @@ def _vmem_plan(
     return need, min(limit, info.vmem_capacity_bytes)
 
 
+def _smem_coeff_supported(
+    compact: bool, local_experts: int, num_experts: int, lanes: int
+) -> bool:
+    """Whether compact SMEM routing coefficients can be sliced from wtab
+    without a matmul (TP where local == num_experts, or EPxTP where
+    local_experts is a lane-aligned divisor of num_experts, e.g. 128 of 256)."""
+    return bool(compact) and (
+        local_experts == num_experts
+        or (local_experts % lanes == 0 and num_experts % local_experts == 0)
+    )
+
+
 def _vmem_plan_compact(
     m,
     h,
@@ -272,6 +290,8 @@ def _vmem_plan_compact(
     nb,
     local_experts,
     compact_rows: int = _COMPACT_ROWS,
+    fast_ring: bool = False,
+    smem_coeff: bool = False,
 ):
     """_vmem_plan of the compact schedule (one expert per slot): x's FP8
     values as f32, its block scales (lane k: block k), the routing table (each
@@ -283,9 +303,18 @@ def _vmem_plan_compact(
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     lanes = info.num_lanes
     e_pad = pl.cdiv(num_experts, lanes) * lanes
+    e_tab = _compact_table_width(local_experts, lanes)
     f32, bf16, u32 = jnp.float32, jnp.bfloat16, jnp.uint32
     rows = m + _GROUP
     r = compact_rows
+    use_smem_coeff = bool(smem_coeff) and _smem_coeff_supported(
+        True, local_experts, num_experts, lanes
+    )
+    slab_w_bytes = (
+        t((r, lanes), f32) + t((_COMPACT_ROWS, e_tab), f32)
+        if use_smem_coeff
+        else t((r, e_pad), f32)
+    )
     fixed = (
         2 * t((m, h), bf16)  # x in, out
         + t((m, e_pad), f32)  # scores
@@ -297,14 +326,14 @@ def _vmem_plan_compact(
         + t((rows, h), f32)  # xq: FP8 values as f32
         + t((rows, lanes), f32)  # xs: block k's scale in lane k
         + t((m + compact_fixed_rows(m, r), h), f32)  # owner + dummy scatter rows
-        + t((m, h), _shared_scratch_dtype(m))  # shared
+        + t((m, h), _shared_scratch_dtype(m, fast_ring=fast_ring))  # shared
         + t((rows, e_pad), f32)  # wtab
         + t((4, e_pad), jnp.int32)  # hits_v
         + t((m, h), FP8)  # sxq
-        + t((_COMPACT_ROWS + 1, _compact_table_width(local_experts, lanes)), jnp.int32)
+        + t((_COMPACT_ROWS + 1, e_tab), jnp.int32)
         + 2 * t((r, h), f32)  # slab x, slab y
         + t((r, lanes), f32)  # slab scales
-        + t((r, e_pad), f32)  # slab routing rows
+        + slab_w_bytes  # slab routing rows or SMEM coeff scratch
         + all_reduce.staged_vmem_bytes(spec, info)
     )
     slot = (
@@ -335,10 +364,16 @@ def _select_vmem_plan(
     compact: bool = False,
     local_experts: int = 0,
     compact_rows: int = _COMPACT_ROWS,
+    fast_ring: bool = False,
+    smem_coeff: bool = False,
 ) -> tuple[int, int, int] | None:
-    """Return ``(nb, need_bytes, vmem_limit_bytes)`` for the deepest ring in
-    ``(4, 3, 2)`` that fits within the VMEM fraction, or ``None``."""
-    for nb in _RING_BUFFER_CANDIDATES:
+    """Return ``(nb, need_bytes, vmem_limit_bytes)`` for the deepest ring that
+    fits within the VMEM fraction, or ``None``."""
+    use_fast_ring = bool(fast_ring) and compact
+    candidates = (
+        _RING_BUFFER_CANDIDATES_FAST if use_fast_ring else _RING_BUFFER_CANDIDATES
+    )
+    for nb in candidates:
         plan = _vmem_plan(
             m,
             h,
@@ -355,6 +390,8 @@ def _select_vmem_plan(
             compact=compact,
             local_experts=local_experts,
             compact_rows=compact_rows,
+            fast_ring=use_fast_ring,
+            smem_coeff=smem_coeff,
         )
         if plan is not None:
             return nb, plan[0], plan[1]
@@ -378,9 +415,12 @@ def kernel_name(
     rs_pair_rows: int = 0,
     wire: str = "bf16",
     ar_fast_pairs: bool = False,
+    ar_fast_pairs_halves: bool = False,
     row_gather: bool = False,
     compact: bool = False,
     compact_rows: int = _COMPACT_ROWS,
+    fast_ring: bool = False,
+    smem_coeff: bool = False,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -400,7 +440,7 @@ def kernel_name(
             else f"-rspairs_{rs_pair_rows}_{wire}"
         )
         if ar_fast_pairs:
-            tag += "_fp"
+            tag += "_fp_h2" if ar_fast_pairs_halves else "_fp"
         name += tag
     if pair_rows:
         name += f"-pairs_{pair_rows}"
@@ -412,6 +452,10 @@ def kernel_name(
         name += "-cp" if compact_rows == _COMPACT_ROWS else f"-cp{compact_rows}"
     elif row_gather:
         name += "-rg"
+    if fast_ring:
+        name += "-fr2"
+    if smem_coeff:
+        name += "-sc"
     return name
 
 
@@ -440,6 +484,8 @@ def can_use_moe_tp_decode_nvfp4(
     row_gather: bool = False,
     compact: bool = False,
     compact_rows: int = _COMPACT_ROWS,
+    fast_ring: bool = False,
+    smem_coeff: bool = False,
 ) -> bool:
     """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel
     (``row_gather``: its row-gathered schedule; ``compact``: its compact
@@ -532,6 +578,8 @@ def can_use_moe_tp_decode_nvfp4(
         compact=compact,
         local_experts=experts,
         compact_rows=compact_rows,
+        fast_ring=fast_ring,
+        smem_coeff=smem_coeff,
     )
     return plan is not None
 
@@ -593,14 +641,17 @@ def _quantize_blocks_compact_f32(x, q_ref, scale_ref):
     scale_ref[pl.ds(m, extra), :] = jnp.zeros((extra, lanes), jnp.float32)
 
 
-def _store_slot_table(wtab, e0, local, tab_ref):
+def _store_slot_table(wtab, e0, local, tab_ref, coeff_ref=None):
     """compact: for every local expert e (lane e of ``tab_ref [R + 1, W]``
     int32, R = _COMPACT_ROWS), the rows of ``wtab [m, E]`` with a nonzero
     weight in column e0 + e (NaN counts, as in the finish's coefficient
     test), ascending, in rows [0, min(n_e, R)); the dummy row m in the other
     rows; n_e in row R. The local window of columns (e0 is runtime data) and
     each row's rank among its column's routed rows come from 0/1 matmuls, so
-    every value is a small integer, exact in f32."""
+    every value is a small integer, exact in f32. When ``coeff_ref`` is given
+    (TP where local == num_experts, or EPxTP where local_experts is a
+    lane-aligned divisor of num_experts), also stores each slot's exact f32
+    routing weight in ``coeff_ref [R, W]``."""
     m, e_pad = wtab.shape
     w = tab_ref.shape[1]
     r = tab_ref.shape[0] - 1
@@ -618,10 +669,26 @@ def _store_slot_table(wtab, e0, local, tab_ref):
     rank = jnp.dot(jnp.where(earlier, 1.0, 0.0), loc_p, preferred_element_type=f32)
     n_e = jnp.sum(loc, axis=0, keepdims=True)  # [1, w]
     rows_f = lax.broadcasted_iota(jnp.int32, (m, w), 0).astype(f32)
+    w_loc = None
+    if coeff_ref is not None:
+        if e_pad == w:
+            w_loc = wtab
+        else:
+            ep_size = e_pad // w
+            w_loc = wtab[:, 0:w]
+            for ep_idx in range(1, ep_size):
+                w_loc = jnp.where(
+                    e0 == ep_idx * local,
+                    wtab[:, ep_idx * w : (ep_idx + 1) * w],
+                    w_loc,
+                )
     for j in range(r):
         sel = jnp.logical_and(loc != 0, rank == float(j))
         rj = jnp.sum(jnp.where(sel, rows_f, 0.0), axis=0, keepdims=True)
         tab_ref[j : j + 1, :] = jnp.where(n_e > j, rj, float(m)).astype(jnp.int32)
+        if coeff_ref is not None and w_loc is not None:
+            cj = jnp.sum(jnp.where(sel, w_loc, 0.0), axis=0, keepdims=True)
+            coeff_ref[j : j + 1, :] = jnp.where(n_e > j, cj, 0.0)
     tab_ref[r : r + 1, :] = n_e.astype(jnp.int32)
 
 
@@ -683,6 +750,7 @@ def _compact_experts(
     fast: bool,
     w2_n_chunk: int,
     fixed_rows: int,
+    coeff_s_ref=None,
 ):
     """The routed experts of the compact schedule (one expert per ring slot),
     into owner_ref.
@@ -708,7 +776,9 @@ def _compact_experts(
     r_slab = sx_ref.shape[0]
     n_row = tab_s_ref.shape[0] - 1  # the slot table's count row
     f32 = jnp.float32
-    slab_cols = lax.broadcasted_iota(jnp.int32, sw_ref.shape, 1)
+    slab_cols = (
+        None if coeff_s_ref is not None else lax.broadcasted_iota(jnp.int32, sw_ref.shape, 1)
+    )
     slab_rows = lax.broadcasted_iota(jnp.int32, (r_slab, 1), 0)
     dense_cols = lax.broadcasted_iota(jnp.int32, (m, wtab_ref.shape[1]), 1)
 
@@ -722,21 +792,30 @@ def _compact_experts(
         cnt2 = jnp.where(jnp.logical_and(in_tab, n > r_slab), n - r_slab, 0)
         return e, cnt1, cnt2, jnp.logical_and(live, n > n_row)
 
-    def copy_row(j, r):
+    def copy_row(j, r, c_val=None):
         sx_ref[pl.ds(j, 1), :] = xq_ref[pl.ds(r, 1), :]
         sxs_ref[pl.ds(j, 1), :] = xs_ref[pl.ds(r, 1), :]
-        sw_ref[pl.ds(j, 1), :] = wtab_ref[pl.ds(r, 1), :]
+        if coeff_s_ref is not None:
+            sw_ref[pl.ds(j, 1), :] = jnp.broadcast_to(c_val, (1, sw_ref.shape[1]))
+        else:
+            sw_ref[pl.ds(j, 1), :] = wtab_ref[pl.ds(r, 1), :]
 
     def gather_rest(e, cnt):
         def body(j, carry):
-            copy_row(j, tab_s_ref[j, e])
+            c_val = coeff_s_ref[j, e] if coeff_s_ref is not None else None
+            copy_row(j, tab_s_ref[j, e], c_val)
             return carry
 
         lax.fori_loop(fixed_rows, jnp.maximum(cnt, fixed_rows), body, 0)
 
     def gather_fixed(e, cnt):
         for j in range(fixed_rows):
-            copy_row(j, jnp.where(j < cnt, tab_s_ref[j, e], m))
+            c_val = (
+                jnp.where(j < cnt, coeff_s_ref[j, e], f32(0.0))
+                if coeff_s_ref is not None
+                else None
+            )
+            copy_row(j, jnp.where(j < cnt, tab_s_ref[j, e], m), c_val)
 
     def scatter_rest(e, cnt):
         def body(j, carry):
@@ -802,9 +881,12 @@ def _compact_experts(
             lambda b: sx_ref[:, pl.ds(b * _Q_BLOCK, _Q_BLOCK)].astype(FP8),
             lambda b: sxs_ref[:, b : b + 1],
         )
-        coeff = jnp.sum(
-            jnp.where(slab_cols == e0 + e, sw_ref[...], 0.0), axis=1, keepdims=True
-        )
+        if coeff_s_ref is not None:
+            coeff = sw_ref[:, 0:1]
+        else:
+            coeff = jnp.sum(
+                jnp.where(slab_cols == e0 + e, sw_ref[...], 0.0), axis=1, keepdims=True
+            )
         return acc, jnp.where(slab_rows < cnt, coeff, 0.0), e, cnt
 
     def issue(q, e, cnt):
@@ -838,7 +920,12 @@ def _compact_experts(
         17..32 rows when r_slab == 16): reuses the dead slabs after step + 1's
         issue and before slot refill."""
         for j in range(r_slab):
-            copy_row(j, jnp.where(j < cnt2, tab_s_ref[r_slab + j, e], m))
+            c_val = (
+                jnp.where(j < cnt2, coeff_s_ref[r_slab + j, e], f32(0.0))
+                if coeff_s_ref is not None
+                else None
+            )
+            copy_row(j, jnp.where(j < cnt2, tab_s_ref[r_slab + j, e], m), c_val)
         acc2, coeff2, _, _ = issue_slot(slot, e, cnt2)
 
         def store2(n0, width, y):
@@ -1195,17 +1282,21 @@ def _kernel(
     w2_n_chunk: int = _W2_N_CHUNK,
     row_gather: bool = False,
     compact: bool = False,
+    fast_ring: bool = False,
+    smem_coeff: bool = False,
 ):
     # row_gather: sxq (VMEM), the group table (VMEM, SMEM), and its DMA
     # semaphore come first in *ar_scr; xq_ref holds x's FP8 values as f32, and
     # xq_ref, xs_ref, owner_ref and wtab_ref hold one dummy 8-row group past
     # row m. Dense (not row_gather) reuses xq_ref for sxq before quantizing xq.
-    # compact: sxq, the slot table (VMEM, SMEM), its DMA semaphore and the
-    # four slabs come first in *ar_scr; xq_ref (FP8 values as f32), xs_ref
-    # ([m + 8, lanes], block k's scale in lane k) and wtab_ref hold the zero
-    # dummy group past row m, owner_ref compact_fixed_rows(m) dummy rows.
+    # compact: sxq, the slot table (VMEM, SMEM), [coeff table (VMEM, SMEM) when
+    # smem_coeff], its DMA semaphore and the four slabs come first in *ar_scr;
+    # xq_ref (FP8 values as f32), xs_ref ([m + 8, lanes], block k's scale in
+    # lane k) and wtab_ref hold the zero dummy group past row m, owner_ref
+    # compact_fixed_rows(m) dummy rows.
     if compact:
-        rg_scr, cp_scr, ar_scr = (), ar_scr[:8], ar_scr[8:]
+        cp_n = 10 if smem_coeff else 8
+        rg_scr, cp_scr, ar_scr = (), ar_scr[:cp_n], ar_scr[cp_n:]
     elif row_gather:
         rg_scr, cp_scr, ar_scr = ar_scr[:4], (), ar_scr[4:]
     else:
@@ -1271,31 +1362,6 @@ def _kernel(
         store_hits()
         copy_hits()
 
-    if compact:
-        # From the final routing table; on its way to SMEM while the shared
-        # expert and the x quantization run. The dummy group's routing rows
-        # are zero, so an absent slab row gets coefficient 0.
-        sxq_ref, tab_v_ref, tab_s_ref, tab_sem, sx_ref, sxs_ref, sw_ref, sy_ref = cp_scr
-        wtab_ref[pl.ds(m, _GROUP), :] = jnp.zeros(
-            (_GROUP, wtab_ref.shape[1]), jnp.float32
-        )
-        _store_slot_table(wtab_main[...], e0, local_experts, tab_v_ref)
-        tab_copy = pltpu.make_async_copy(tab_v_ref, tab_s_ref, tab_sem.at[0])
-        tab_copy.start()
-    elif row_gather:
-        # From the final routing table; on its way to SMEM while the shared
-        # expert and the x quantization run. The dummy group's routing rows
-        # are zero, so its rows get coefficient 0 like any unrouted row.
-        sxq_ref, grp_v_ref, grp_s_ref, grp_sem = rg_scr
-        wtab_ref[pl.ds(m, _GROUP), :] = jnp.zeros(
-            (_GROUP, wtab_ref.shape[1]), jnp.float32
-        )
-        _store_group_table(wtab_main[...], grp_v_ref)
-        grp_copy = pltpu.make_async_copy(grp_v_ref, grp_s_ref, grp_sem.at[0])
-        grp_copy.start()
-    else:
-        sxq_ref = xq_ref
-
     def count_active(e, cnt):
         e_pad = hits_s_ref.shape[1]
         col = jnp.minimum(e0 + e, e_pad - 1)
@@ -1349,24 +1415,87 @@ def _kernel(
             )
         return copies
 
-    if fast:
+    def _prime_ring():
+        if fast:
 
-        def prime_fast(item, carry):
-            for copy in transfers(item):
-                copy.start()
-            return carry
-
-        lax.fori_loop(0, jnp.minimum(n_main, nb), prime_fast, 0)
-    else:
-
-        def prime(step):
-            @pl.when(step < n_main)
-            def start():
-                for copy in transfers(step):
+            def prime_fast(item, carry):
+                for copy in transfers(item):
                     copy.start()
+                return carry
 
-        for s in range(nb):
-            prime(jnp.int32(s))
+            lax.fori_loop(0, jnp.minimum(n_main, nb), prime_fast, 0)
+        else:
+
+            def prime(step):
+                @pl.when(step < n_main)
+                def start():
+                    for copy in transfers(step):
+                        copy.start()
+
+            for s in range(nb):
+                prime(jnp.int32(s))
+
+    if fast_ring:
+        _prime_ring()
+
+    coeff_s_ref = None
+    coeff_copy = None
+    if compact:
+        # From the final routing table; on its way to SMEM while the shared
+        # expert and the x quantization run. The dummy group's routing rows
+        # are zero, so an absent slab row gets coefficient 0.
+        if smem_coeff:
+            (
+                sxq_ref,
+                tab_v_ref,
+                tab_s_ref,
+                coeff_v_ref,
+                coeff_s_ref,
+                tab_sem,
+                sx_ref,
+                sxs_ref,
+                sw_ref,
+                sy_ref,
+            ) = cp_scr
+        else:
+            (
+                sxq_ref,
+                tab_v_ref,
+                tab_s_ref,
+                tab_sem,
+                sx_ref,
+                sxs_ref,
+                sw_ref,
+                sy_ref,
+            ) = cp_scr
+            coeff_v_ref = None
+        wtab_ref[pl.ds(m, _GROUP), :] = jnp.zeros(
+            (_GROUP, wtab_ref.shape[1]), jnp.float32
+        )
+        _store_slot_table(
+            wtab_main[...], e0, local_experts, tab_v_ref, coeff_ref=coeff_v_ref
+        )
+        tab_copy = pltpu.make_async_copy(tab_v_ref, tab_s_ref, tab_sem.at[0])
+        tab_copy.start()
+        if coeff_v_ref is not None and coeff_s_ref is not None:
+            coeff_copy = pltpu.make_async_copy(coeff_v_ref, coeff_s_ref, tab_sem.at[1])
+            coeff_copy.start()
+    elif row_gather:
+        # From the final routing table; on its way to SMEM while the shared
+        # expert and the x quantization run. The dummy group's routing rows
+        # are zero, so its rows get coefficient 0 like any unrouted row.
+        sxq_ref, grp_v_ref, grp_s_ref, grp_sem = rg_scr
+        wtab_ref[pl.ds(m, _GROUP), :] = jnp.zeros(
+            (_GROUP, wtab_ref.shape[1]), jnp.float32
+        )
+        _store_group_table(wtab_main[...], grp_v_ref)
+        grp_copy = pltpu.make_async_copy(grp_v_ref, grp_s_ref, grp_sem.at[0])
+        grp_copy.start()
+    else:
+        sxq_ref = xq_ref
+
+    if not fast_ring:
+        _prime_ring()
 
     for copy in shared_copies:
         copy.wait()
@@ -1381,6 +1510,8 @@ def _kernel(
     if compact:
         _quantize_blocks_compact_f32(x_ref[...], xq_ref, xs_ref)
         tab_copy.wait()
+        if coeff_copy is not None:
+            coeff_copy.wait()
         _compact_experts(
             xq_ref,
             xs_ref,
@@ -1406,6 +1537,7 @@ def _kernel(
             fast=fast,
             w2_n_chunk=w2_n_chunk,
             fixed_rows=compact_fixed_rows(m, sx_ref.shape[0]),
+            coeff_s_ref=coeff_s_ref,
         )
         if ar_spec.fast_pairs:
             cw = h // ar_spec.n
@@ -1601,6 +1733,8 @@ def _kernel(
         "row_gather",
         "compact",
         "compact_rows",
+        "fast_ring",
+        "smem_coeff",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -1634,6 +1768,8 @@ def moe_tp_decode_nvfp4(
     row_gather: bool = False,
     compact: bool = False,
     compact_rows: int = _COMPACT_ROWS,
+    fast_ring: bool = False,
+    smem_coeff: bool = False,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
@@ -1645,6 +1781,10 @@ def moe_tp_decode_nvfp4(
     precedence over row_gather), the same output bits for finite routed
     weights and scales.
     compact_rows: slab height (16 or 32; default 32) for the compact schedule.
+    fast_ring: deeper weight ring (up to 6 slots via bf16 shared scratch) and
+    early priming before slot-table construction; same output bits.
+    smem_coeff: precompute per-expert compact slab routing coefficients into
+    SMEM alongside the slot table (TP8 / local == num_experts); same output bits.
     rs_pairs / ar_wire: 2-stage chip-paired reduce-scatter row threshold and
     inter-chip Stage-2 wire format ("bf16", "int16", or "int8").
     """
@@ -1664,6 +1804,10 @@ def moe_tp_decode_nvfp4(
             f"{info.num_lanes}"
         )
     row_gather = row_gather and not compact
+    use_fast_ring = bool(fast_ring) and compact
+    use_smem_coeff = bool(smem_coeff) and _smem_coeff_supported(
+        compact, experts, num_experts, info.num_lanes
+    )
     if compact and compact_rows not in _COMPACT_SLAB_CHOICES:
         raise ValueError(
             f"compact_rows must be one of {_COMPACT_SLAB_CHOICES}, got {compact_rows}"
@@ -1703,6 +1847,8 @@ def moe_tp_decode_nvfp4(
         compact=compact,
         local_experts=experts,
         compact_rows=compact_rows,
+        fast_ring=use_fast_ring,
+        smem_coeff=use_smem_coeff,
     )
     if plan is None:
         raise ValueError(
@@ -1726,17 +1872,33 @@ def moe_tp_decode_nvfp4(
         xq_scr = pltpu.VMEM((rows, h), jnp.float32 if row_gather else FP8)
         xs_scr = pltpu.VMEM((h // _Q_BLOCK, rows, lanes), jnp.float32)
     if compact:
-        tab_shape = (_COMPACT_ROWS + 1, _compact_table_width(experts, lanes))
-        sched_scratch = [
-            pltpu.VMEM((m, h), FP8),  # sxq
-            pltpu.VMEM(tab_shape, jnp.int32),  # slot table
-            pltpu.SMEM(tab_shape, jnp.int32),
-            pltpu.SemaphoreType.DMA((1,)),
-            pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: x
-            pltpu.VMEM((compact_rows, lanes), jnp.float32),  # slab: scales
-            pltpu.VMEM((compact_rows, e_pad), jnp.float32),  # slab: routing
-            pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: results
-        ]
+        e_tab = _compact_table_width(experts, lanes)
+        tab_shape = (_COMPACT_ROWS + 1, e_tab)
+        if use_smem_coeff:
+            coeff_shape = (_COMPACT_ROWS, e_tab)
+            sched_scratch = [
+                pltpu.VMEM((m, h), FP8),  # sxq
+                pltpu.VMEM(tab_shape, jnp.int32),  # slot table
+                pltpu.SMEM(tab_shape, jnp.int32),
+                pltpu.VMEM(coeff_shape, jnp.float32),  # coeff table
+                pltpu.SMEM(coeff_shape, jnp.float32),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: x
+                pltpu.VMEM((compact_rows, lanes), jnp.float32),  # slab: scales
+                pltpu.VMEM((compact_rows, lanes), jnp.float32),  # slab: coeff
+                pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: results
+            ]
+        else:
+            sched_scratch = [
+                pltpu.VMEM((m, h), FP8),  # sxq
+                pltpu.VMEM(tab_shape, jnp.int32),  # slot table
+                pltpu.SMEM(tab_shape, jnp.int32),
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: x
+                pltpu.VMEM((compact_rows, lanes), jnp.float32),  # slab: scales
+                pltpu.VMEM((compact_rows, e_pad), jnp.float32),  # slab: routing
+                pltpu.VMEM((compact_rows, h), jnp.float32),  # slab: results
+            ]
     elif row_gather:
         sched_scratch = [
             pltpu.VMEM((m, h), FP8),
@@ -1806,6 +1968,8 @@ def moe_tp_decode_nvfp4(
             w2_n_chunk=w2_n_chunk,
             row_gather=row_gather,
             compact=compact,
+            fast_ring=use_fast_ring,
+            smem_coeff=use_smem_coeff,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1824,7 +1988,7 @@ def moe_tp_decode_nvfp4(
                 xq_scr,
                 xs_scr,
                 pltpu.VMEM((owner_rows, h), jnp.float32),
-                pltpu.VMEM((m, h), _shared_scratch_dtype(m)),
+                pltpu.VMEM((m, h), _shared_scratch_dtype(m, fast_ring=use_fast_ring)),
                 pltpu.VMEM((rows, e_pad), jnp.float32),
                 pltpu.VMEM((4 if fast else 1, e_pad), jnp.int32),
                 pltpu.SMEM((4 if fast else 1, e_pad), jnp.int32),
@@ -1856,9 +2020,12 @@ def moe_tp_decode_nvfp4(
             rs_pair_rows=ar_spec.rs_pair_rows,
             wire=ar_spec.wire,
             ar_fast_pairs=ar_spec.fast_pairs,
+            ar_fast_pairs_halves=ar_spec.fast_pairs_halves,
             row_gather=row_gather,
             compact=compact,
             compact_rows=compact_rows,
+            fast_ring=use_fast_ring,
+            smem_coeff=use_smem_coeff,
         ),
     )(
         *metas,

@@ -1043,6 +1043,7 @@ def _merge_q8_slots_tiled_into(
     vdim: int,
     used_blocks: int,
     live_hdr_mask: jax.Array | None,
+    fma_q8: bool = False,
 ) -> None:
     """Row-tiled twin of ``_merge_q8_slots`` + ``einshape('(tl)d->tld')`` that
     accumulates in 32-row f32 tiles and writes directly into ``out_dst``."""
@@ -1088,7 +1089,11 @@ def _merge_q8_slots_tiled_into(
                         jnp.float32
                     )
                     wk = w_cs[k + 1][r_sub : r_sub + r_inner]
-                    acc = acc + jnp.where(wk > 0.0, pk * wk, 0.0)
+                    if fma_q8:
+                        # int8 -> f32 is always finite, and (+0.0) + (-0.0) == +0.0.
+                        acc = acc + pk * wk
+                    else:
+                        acc = acc + jnp.where(wk > 0.0, pk * wk, 0.0)
                 bf16_subs.append(acc.astype(jnp.bfloat16))
             merged_tile = (
                 jnp.concatenate(bf16_subs, axis=0)
@@ -1119,6 +1124,7 @@ def _dcp_online_lse_combine_single(
     interpret: bool | pltpu.InterpretParams = False,
     wire: str = "bf16",
     fast_pairs: bool = False,
+    stream_pairs: bool = False,
 ) -> jax.Array:
     tokens, num_heads, vdim = partial.shape
     local = num_heads // num_cores
@@ -1132,6 +1138,8 @@ def _dcp_online_lse_combine_single(
     sized = live_tokens is not None
     q8 = wire == "int8"
     use_fast_pairs = bool(fast_pairs) and mode == "pairs"
+    use_stream = bool(stream_pairs) and mode == "pairs" and not use_fast_pairs
+    no_chunk_f32 = use_fast_pairs or use_stream
     if q8 and not _wire_geometry_ok(tokens, num_heads, num_cores, vdim, mode, wire):
         raise ValueError(
             f"wire='int8' unsupported for mode={mode!r}, tokens={tokens}, "
@@ -1343,7 +1351,7 @@ def _dcp_online_lse_combine_single(
         chips = num_cores // 2
         direct_head_slice = local % 8 == 0
         chip_head_slice = not direct_head_slice and (2 * local) % 8 == 0
-        compact_own = use_fast_pairs and q8 and direct_head_slice
+        compact_own = no_chunk_f32 and q8 and direct_head_slice
 
         def pairs_kernel(*refs):
             refs_list = list(refs)
@@ -1361,7 +1369,7 @@ def _dcp_online_lse_combine_single(
             loc_sem: Any = None
             own_hdrs: Any = None
             own_half: Any = None
-            if q8 and use_fast_pairs:
+            if q8 and no_chunk_f32:
                 if compact_own:
                     (
                         part_ref,
@@ -1593,8 +1601,11 @@ def _dcp_online_lse_combine_single(
                 # Stage 0 (pipelined): slice only mate's 8-sublane-aligned heads
                 # directly from VMEM `part_ref` in rotated chip order and launch
                 # each intra-chip DMA immediately (skipping `own_half` partial
-                # staging and all full-block `jnp.where` selects).
-                for s in range(chips):
+                # staging and all full-block `jnp.where` selects). Under
+                # `use_stream`, launch only `prefetch_mates` blocks up front so
+                # Stage-2 ICI starts earlier while later mate packs overlap ICI.
+                init_mates = prefetch_mates if use_stream else chips
+                for s in range(init_mates):
                     to = lax.rem(chip + 1 + s, chips)
                     pack_mate_block(to)
                     launch_mate(s, to)
@@ -1603,24 +1614,30 @@ def _dcp_online_lse_combine_single(
                 # local=4, 8 heads per chip): slice one chip's head pair at a
                 # time in rotated chip order and launch each intra-chip DMA
                 # immediately without a full-tensor [T, H, D] VMEM relayout.
-                for s in range(chips):
-                    to = lax.rem(chip + 1 + s, chips)
-                    h_chip = pl.multiple_of(2 * to * local, 8)
-                    pair_prt = pltpu.einshape(
-                        "t(ql)d->q(tl)d",
-                        part_ref[:, pl.ds(h_chip, 2 * local), :],
-                        q=2,
-                        l=local,
-                    )
-                    b_even = pltpu.bitcast(pair_prt[0], jnp.int16)
-                    b_odd = pltpu.bitcast(pair_prt[1], jnp.int16)
-                    mate_send[to, pl.ds(HEADER_ROWS, part_rows), :] = jnp.where(
-                        parity == 0, b_odd, b_even
-                    )
-                    launch_mate(s, to)
-                    own_half[to, pl.ds(HEADER_ROWS, part_rows), :] = jnp.where(
-                        parity == 0, b_even, b_odd
-                    )
+                if use_stream:
+                    for s in range(prefetch_mates):
+                        to = lax.rem(chip + 1 + s, chips)
+                        pack_mate_block(to)
+                        launch_mate(s, to)
+                else:
+                    for s in range(chips):
+                        to = lax.rem(chip + 1 + s, chips)
+                        h_chip = pl.multiple_of(2 * to * local, 8)
+                        pair_prt = pltpu.einshape(
+                            "t(ql)d->q(tl)d",
+                            part_ref[:, pl.ds(h_chip, 2 * local), :],
+                            q=2,
+                            l=local,
+                        )
+                        b_even = pltpu.bitcast(pair_prt[0], jnp.int16)
+                        b_odd = pltpu.bitcast(pair_prt[1], jnp.int16)
+                        mate_send[to, pl.ds(HEADER_ROWS, part_rows), :] = jnp.where(
+                            parity == 0, b_odd, b_even
+                        )
+                        launch_mate(s, to)
+                        own_half[to, pl.ds(HEADER_ROWS, part_rows), :] = jnp.where(
+                            parity == 0, b_even, b_odd
+                        )
             else:
                 p_qctld = pltpu.einshape(
                     "t(cql)d->qc(tl)d", part_ref[...], c=chips, q=2, l=local
@@ -1640,6 +1657,17 @@ def _dcp_online_lse_combine_single(
                     own_half[i, pl.ds(HEADER_ROWS, part_rows), :] = jnp.where(
                         parity == 0, b_even, b_odd
                     )
+
+            def maybe_stream_next_mate(s: int):
+                if (
+                    use_stream
+                    and (direct_head_slice or chip_head_slice)
+                    and s + prefetch_mates < chips
+                ):
+                    s_nxt = s + prefetch_mates
+                    to_nxt = lax.rem(chip + 1 + s_nxt, chips)
+                    pack_mate_block(to_nxt)
+                    launch_mate(s_nxt, to_nxt)
 
             # Stage 1 (pipelined): as each mate block lands, combine in f32
             # in 32-row sub-tiles (keeping live f32 tiles within physical VREGs)
@@ -1777,6 +1805,7 @@ def _dcp_online_lse_combine_single(
                                     c_row0 = c_idx * LANES
                                     c_rows = min(LANES, part_rows - c_row0)
                                     m128_parts = []
+                                    sc_tiles = []
                                     for off_o, r_outer, r_inner in _tile_steps(
                                         c_rows, local, Q8_HEADER_ROWS
                                     ):
@@ -1828,45 +1857,85 @@ def _dcp_online_lse_combine_single(
                                             o_f32 = jnp.where(
                                                 wa_s > 0.0, pa * wa_s, 0.0
                                             ) + jnp.where(wb_s > 0.0, pb * wb_s, 0.0)
-                                            chunk_f32[pl.ds(r_sub, r_inner), :] = o_f32
-                                            m128_parts.append(
-                                                _row_absmax_128(o_f32, vdim)
-                                            )
-                                    m128_all = (
-                                        jnp.concatenate(m128_parts, axis=0)
-                                        if len(m128_parts) > 1
-                                        else m128_parts[0]
-                                    )
-                                    amax = jnp.max(m128_all, axis=1, keepdims=True)
-                                    sc_chunk = jnp.where(
-                                        amax > 0.0,
-                                        amax * jnp.float32(1.0 / Q8_MAX),
-                                        jnp.float32(1.0),
-                                    )
-                                    inv_chunk = jnp.float32(1.0) / sc_chunk
-                                    r_cur = 0
-                                    while r_cur < c_rows:
-                                        r_step_q = min(32, c_rows - r_cur)
-                                        o_tile = chunk_f32[pl.ds(r_cur, r_step_q), :]
-                                        inv_s = inv_chunk[r_cur : r_cur + r_step_q]
-                                        q_val = (
-                                            jnp.clip(
-                                                jnp.round(o_tile * inv_s),
-                                                -Q8_MAX,
-                                                Q8_MAX,
-                                            )
-                                            .astype(jnp.int32)
-                                            .astype(jnp.int8)
+                                            if use_stream:
+                                                m128 = _row_absmax_128(o_f32, vdim)
+                                                amax = jnp.max(
+                                                    m128, axis=1, keepdims=True
+                                                )
+                                                sc_tile = jnp.where(
+                                                    amax > 0.0,
+                                                    amax * jnp.float32(1.0 / Q8_MAX),
+                                                    jnp.float32(1.0),
+                                                )
+                                                inv_tile = jnp.float32(1.0) / sc_tile
+                                                q_val = (
+                                                    jnp.clip(
+                                                        jnp.round(o_f32 * inv_tile),
+                                                        -Q8_MAX,
+                                                        Q8_MAX,
+                                                    )
+                                                    .astype(jnp.int32)
+                                                    .astype(jnp.int8)
+                                                )
+                                                q_send[
+                                                    s,
+                                                    pl.ds(
+                                                        Q8_HEADER_ROWS + r_off, r_inner
+                                                    ),
+                                                    :,
+                                                ] = q_val
+                                                sc_tiles.append(sc_tile)
+                                            else:
+                                                chunk_f32[pl.ds(r_sub, r_inner), :] = (
+                                                    o_f32
+                                                )
+                                                m128_parts.append(
+                                                    _row_absmax_128(o_f32, vdim)
+                                                )
+                                    if use_stream:
+                                        sc_chunk = (
+                                            jnp.concatenate(sc_tiles, axis=0)
+                                            if len(sc_tiles) > 1
+                                            else sc_tiles[0]
                                         )
-                                        q_send[
-                                            s,
-                                            pl.ds(
-                                                Q8_HEADER_ROWS + c_row0 + r_cur,
-                                                r_step_q,
-                                            ),
-                                            :,
-                                        ] = q_val
-                                        r_cur += r_step_q
+                                    else:
+                                        m128_all = (
+                                            jnp.concatenate(m128_parts, axis=0)
+                                            if len(m128_parts) > 1
+                                            else m128_parts[0]
+                                        )
+                                        amax = jnp.max(m128_all, axis=1, keepdims=True)
+                                        sc_chunk = jnp.where(
+                                            amax > 0.0,
+                                            amax * jnp.float32(1.0 / Q8_MAX),
+                                            jnp.float32(1.0),
+                                        )
+                                        inv_chunk = jnp.float32(1.0) / sc_chunk
+                                        r_cur = 0
+                                        while r_cur < c_rows:
+                                            r_step_q = min(32, c_rows - r_cur)
+                                            o_tile = chunk_f32[
+                                                pl.ds(r_cur, r_step_q), :
+                                            ]
+                                            inv_s = inv_chunk[r_cur : r_cur + r_step_q]
+                                            q_val = (
+                                                jnp.clip(
+                                                    jnp.round(o_tile * inv_s),
+                                                    -Q8_MAX,
+                                                    Q8_MAX,
+                                                )
+                                                .astype(jnp.int32)
+                                                .astype(jnp.int8)
+                                            )
+                                            q_send[
+                                                s,
+                                                pl.ds(
+                                                    Q8_HEADER_ROWS + c_row0 + r_cur,
+                                                    r_step_q,
+                                                ),
+                                                :,
+                                            ] = q_val
+                                            r_cur += r_step_q
                                     if c_rows < LANES:
                                         sc_chunk = jnp.pad(
                                             sc_chunk,
@@ -1895,6 +1964,7 @@ def _dcp_online_lse_combine_single(
                                 @pl.when(taken)
                                 def _(s=s, to=to, part_sz=part_sz):
                                     push_q_step(s, to, part_sz)
+                        maybe_stream_next_mate(s)
                         continue
 
                     own_dst_idx = jnp.int32(0) if compact_own else to
@@ -1963,6 +2033,7 @@ def _dcp_online_lse_combine_single(
                             @pl.when(taken)
                             def _(to=to, is_remote=is_remote, part_sz=part_sz):
                                 push_chip_step(to, is_remote, part_sz)
+                    maybe_stream_next_mate(s)
                     continue
 
                 if direct_head_slice:
@@ -2007,6 +2078,7 @@ def _dcp_online_lse_combine_single(
                             @pl.when(taken)
                             def _(s=s, to=to, part_sz=part_sz):
                                 push_q_step(s, to, part_sz)
+                    maybe_stream_next_mate(s)
                     continue
                 c_hdr, c_prt = _merge_two_blocks(
                     read_own_hdr(to),
@@ -2031,6 +2103,7 @@ def _dcp_online_lse_combine_single(
                         @pl.when(taken)
                         def _(to=to, is_remote=is_remote, part_sz=part_sz):
                             push_chip_step(to, is_remote, part_sz)
+                maybe_stream_next_mate(s)
 
             out_dst = out_ref if out_vmem else v_out
             if q8:
@@ -2048,6 +2121,7 @@ def _dcp_online_lse_combine_single(
                         vdim=vdim,
                         used_blocks=used_blocks,
                         live_hdr_mask=live_hdr_mask,
+                        fma_q8=use_stream,
                     )
                 else:
                     merged = _merge_q8_slots(
@@ -2128,7 +2202,7 @@ def _dcp_online_lse_combine_single(
                 out_cp.wait()
 
         kernel_fn = pairs_kernel
-        if q8 and use_fast_pairs:
+        if q8 and no_chunk_f32:
             own_scratch = (
                 [
                     pltpu.VMEM((chips, HEADER_ROWS, hdr_cols), jnp.int16),  # own_hdrs
@@ -2199,6 +2273,7 @@ def _dcp_online_lse_combine_single(
         f"dcp_online_lse_combine_{mode}_n{num_cores}_t{tokens}_h{num_heads}_d{vdim}"
         + ("_q8" if q8 else "")
         + ("_fp" if use_fast_pairs else "")
+        + ("_st" if use_stream else "")
         + ("_live" if sized else "")
         + ("_ov" if out_vmem else "")
         + name_suffix
@@ -2236,6 +2311,7 @@ def dcp_online_lse_combine(
     interpret: bool | pltpu.InterpretParams = False,
     wire: str = "bf16",
     fast_pairs: bool = False,
+    stream_pairs: bool = False,
 ) -> jax.Array:
     """Combine ``partial`` ``bf16[T, H, D]`` and ``lse`` ``f32[T, H]`` across
     ``num_cores`` ranks of ``axis`` into ``bf16[T, H // num_cores, D]`` inside a
@@ -2271,6 +2347,12 @@ def dcp_online_lse_combine(
         merge/pushes, quantize int8 wire tiles directly in VREGs (dropping
         ``chunk_f32``), batch scale-header transposes, and compact own-chip
         VMEM scratch when ``local % 8 == 0``.
+      stream_pairs: when ``True`` in pairs mode (and ``fast_pairs`` is ``False``),
+        keep the entry barrier unchanged, prefetch two mate blocks up front and
+        pack/launch later mates after each Stage-1 ICI push, quantize int8 tiles
+        in VREGs into inline scale headers (dropping ``chunk_f32`` and compacting
+        own-chip VMEM when ``local % 8 == 0``), and use FMA on finite int8 slots
+        during the final merge.
     """
     if partial.ndim != 3 or lse.ndim != 2:
         raise ValueError(
@@ -2296,7 +2378,7 @@ def dcp_online_lse_combine(
         vmem_limit_bytes=vmem_limit_bytes,
         max_single_pass_tokens=max_single_pass_tokens,
         wire=wire,
-        fast_pairs=fast_pairs,
+        fast_pairs=fast_pairs or stream_pairs,
     )
     if not chunks:
         raise ValueError(
@@ -2323,6 +2405,7 @@ def dcp_online_lse_combine(
             interpret=interpret,
             wire=wire,
             fast_pairs=fast_pairs,
+            stream_pairs=stream_pairs,
         )
 
     live_vec = (
@@ -2361,6 +2444,7 @@ def dcp_online_lse_combine(
                 interpret=interpret,
                 wire=wire,
                 fast_pairs=fast_pairs,
+                stream_pairs=stream_pairs,
             )
         )
         offset += chunk_tokens
